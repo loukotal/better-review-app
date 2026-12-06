@@ -1,0 +1,132 @@
+# Builds the macOS app and publishes it as a GitHub Release when a version tag is pushed
+# (scripts/release.sh 0.2.0 bumps the version, tags and pushes).
+#
+# Without signing secrets the app is ad-hoc signed: it works, but people who download the .dmg
+# in a browser must allow it once in System Settings → Privacy & Security (the install script in
+# the README avoids that). With the secrets below it is Developer ID-signed and notarized.
+#
+# Repository secrets (Settings → Secrets and variables → Actions), all optional together:
+#   MACOS_CERTIFICATE         base64 of the "Developer ID Application" certificate .p12
+#   MACOS_CERTIFICATE_PASSWORD  the .p12's password
+#   MACOS_SIGN_IDENTITY       e.g. "Developer ID Application: Jane Doe (ABCDE12345)"
+#   NOTARY_KEY                base64 of the App Store Connect API key (.p8)
+#   NOTARY_KEY_ID             its key id
+#   NOTARY_ISSUER_ID          its issuer id
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build, e.g. v0.2.0
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+
+      - name: Check the tag matches the app version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
+          [[ "$TAG" == "v$version" ]] || { echo "Tag $TAG doesn't match app/Cargo.toml version $version" >&2; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Set up pnpm
+        run: corepack enable && corepack prepare pnpm@11.1.1 --activate
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Import the signing certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "$MACOS_CERTIFICATE" ]]; then
+            echo "No signing secrets: building an ad-hoc signed app."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 16)"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          echo "SIGN_IDENTITY=$MACOS_SIGN_IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Build Better Review.app (universal)
+        run: scripts/install-macos.sh --bundle-only --universal
+
+      - name: Notarize
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [[ -z "${SIGN_IDENTITY:-}" || -z "$NOTARY_KEY" ]]; then
+            echo "Not notarizing (no Developer ID signature or notary key)."
+            exit 0
+          fi
+          echo "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k --keepParent "dist/Better Review.app" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$RUNNER_TEMP/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 30m
+          xcrun stapler staple "dist/Better Review.app"
+          rm "$RUNNER_TEMP/notary.p8"
+
+      - name: Package
+        run: |
+          cd dist
+          zip="BetterReview-$VERSION-macos.zip"
+          ditto -c -k --keepParent "Better Review.app" "$zip"
+          shasum -a 256 "$zip" > "$zip.sha256"
+          mkdir dmg && ditto "Better Review.app" "dmg/Better Review.app" && ln -s /Applications dmg/Applications
+          hdiutil create -volname "Better Review" -srcfolder dmg -ov -format UDZO "BetterReview-$VERSION.dmg"
+          if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+            codesign --force --timestamp --sign "$SIGN_IDENTITY" "BetterReview-$VERSION.dmg"
+          fi
+          shasum -a 256 "BetterReview-$VERSION.dmg" > "BetterReview-$VERSION.dmg.sha256"
+          ls -la
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          files=("BetterReview-$VERSION.dmg" "BetterReview-$VERSION.dmg.sha256" "BetterReview-$VERSION-macos.zip" "BetterReview-$VERSION-macos.zip.sha256")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --title "Better Review $VERSION" --generate-notes --verify-tag
+          fi
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true

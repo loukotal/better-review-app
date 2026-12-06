@@ -1,0 +1,1573 @@
+//! App state and actions. Network work runs on Rune's worker pool and lands back on the UI
+//! thread through `AppHandle::update_if`; every PR-scoped result is fenced by a generation
+//! number so a slow response for a PR you already left is dropped.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rune::{AppHandle, TextEdit, Tx};
+use rune_kit::diff::{Annotation, DiffState, FileDiff, LineRange, LineRef, Side, parse};
+use rune_kit::shell::PaneState;
+use rune_kit::{FileNode, FileTree, TreeModel};
+use serde_json::{Value, json};
+
+use crate::api::{Api, uuid};
+use crate::tokens::{self, AiAnnotation};
+use crate::types::*;
+
+pub enum Load<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Load<T> {
+    pub fn ready(&self) -> Option<&T> {
+        if let Load::Ready(t) = self { Some(t) } else { None }
+    }
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Load::Loading)
+    }
+}
+
+pub enum Boot {
+    Starting(String),
+    Ready,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Pr,
+    Feed,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListFilter {
+    Requested,
+    Mine,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrTab {
+    Overview,
+    Changes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Original,
+    Reading,
+}
+
+#[derive(Clone, Copy)]
+pub struct Change {
+    pub added: u32,
+    pub removed: u32,
+    pub status: char,
+}
+
+pub enum ChatPart {
+    Markdown(String),
+    Reasoning(String),
+    Tool { name: String, state: String, detail: String },
+}
+
+pub struct ChatMessage {
+    pub id: String,
+    pub submission_id: Option<String>,
+    pub user: bool,
+    pub parts: Vec<ChatPart>,
+}
+
+/// A snapshot with its tokens already parsed (done on the stream thread).
+pub struct ChatRender {
+    pub messages: Vec<ChatMessage>,
+    pub annotations: Vec<AiAnnotation>,
+    pub order: Option<Vec<String>>,
+    pub running: bool,
+    pub compacting: bool,
+    pub failure: Option<String>,
+    pub cost: f64,
+}
+
+impl ChatRender {
+    pub fn from_snapshot(snap: &ReviewSnapshot) -> ChatRender {
+        let mut annotations: Vec<AiAnnotation> = Vec::new();
+        let mut order = None;
+        let messages = snap
+            .messages
+            .iter()
+            .map(|m| {
+                let user = m.role == "user";
+                let parts = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p.kind.as_str() {
+                        "text" => {
+                            let t = p.text.clone().unwrap_or_default();
+                            if user {
+                                return Some(ChatPart::Markdown(t));
+                            }
+                            let parsed = tokens::parse(&t);
+                            for a in parsed.annotations {
+                                if !annotations.iter().any(|x| x.id == a.id) {
+                                    annotations.push(a);
+                                }
+                            }
+                            if parsed.order.is_some() {
+                                order = parsed.order;
+                            }
+                            Some(ChatPart::Markdown(parsed.markdown))
+                        }
+                        "reasoning" => p.text.clone().filter(|t| !t.trim().is_empty()).map(ChatPart::Reasoning),
+                        "dynamic-tool" => {
+                            let input = p.input.as_ref().map(summarize_input).unwrap_or_default();
+                            Some(ChatPart::Tool {
+                                name: p.tool_name.clone().unwrap_or_else(|| "tool".into()),
+                                state: p.state.clone().unwrap_or_default(),
+                                detail: p.error_text.clone().unwrap_or(input),
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                ChatMessage { id: m.id.clone(), submission_id: m.submission_id.clone(), user, parts }
+            })
+            .collect();
+        let failure = snap.settlements.last().filter(|s| s.outcome == "failed").map(|s| s.error.clone().unwrap_or_else(|| "The review failed.".into()));
+        ChatRender {
+            messages,
+            annotations,
+            order,
+            running: snap.running,
+            compacting: snap.compacting,
+            failure,
+            cost: snap.usage.as_ref().map(|u| u.cost).unwrap_or(0.0),
+        }
+    }
+}
+
+fn summarize_input(v: &Value) -> String {
+    let Some(obj) = v.as_object() else { return String::new() };
+    let mut out = Vec::new();
+    for key in ["path", "query", "pattern", "command", "paths", "files"] {
+        if let Some(val) = obj.get(key) {
+            let s = match val {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out.push(s.chars().take(120).collect::<String>());
+        }
+    }
+    out.join(" · ")
+}
+
+pub struct Chat {
+    pub session_id: Option<String>,
+    pub render: Option<ChatRender>,
+    pub stop: Option<Arc<AtomicBool>>,
+    pub input: TextEdit,
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub checkout: String,
+    pub starting: bool,
+    /// Bumped on every transcript update; keys the memoized chat pane.
+    pub version: u64,
+}
+
+impl Chat {
+    fn new() -> Chat {
+        Chat { session_id: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0 }
+    }
+    pub fn running(&self) -> bool {
+        self.render.as_ref().is_some_and(|r| r.running)
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct Composer {
+    pub range: LineRange,
+    pub path: String,
+    pub edit: TextEdit,
+}
+
+/// A question about selected lines, asked inline; its answer streams back under the code.
+pub struct InlineAsk {
+    pub range: LineRange,
+    pub path: String,
+    pub code: String,
+    pub edit: TextEdit,
+    pub question: Option<String>,
+    pub submission_id: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct PrView {
+    pub epoch: u64,
+    pub url: String,
+    pub tab: PrTab,
+    pub core: Load<PrCore>,
+    pub extras: Load<PrExtras>,
+    pub detail: Load<PrDetail>,
+    /// `None` is the full PR; otherwise a commit SHA.
+    pub scope: Option<String>,
+    pub mode: ViewMode,
+    pub commit_diffs: HashMap<String, String>,
+    pub scope_loading: bool,
+    pub reading: Load<ReadingDiff>,
+    pub reading_open: bool,
+    pub diff: DiffState,
+    pub files: TreeModel<FileNode<Change>>,
+    pub file_count: usize,
+    pub show_tree: bool,
+    /// GitHub review threads drawn in the diff.
+    pub show_comments: bool,
+    pub selection: Option<LineRange>,
+    pub composer: Option<Composer>,
+    pub inline_ask: Option<InlineAsk>,
+    pub reply: Option<(u64, TextEdit)>,
+    pub review_body: TextEdit,
+    pub conversation: TextEdit,
+    pub chat: Chat,
+    pub hidden_ai: Vec<String>,
+    pub pending_writes: u32,
+    pub notice: Option<(bool, String)>,
+    pub merge_busy: bool,
+    pub open_select: Option<&'static str>,
+    pub client_id: String,
+}
+
+pub struct State {
+    pub handle: AppHandle<State>,
+    pub api: Option<Arc<Api>>,
+    pub boot: Boot,
+    pub attached: bool,
+    pub page: Page,
+    /// Where ⌘, returns to when it closes Settings.
+    pub before_settings: Page,
+    pub sidebar: PaneState,
+    pub inspector: PaneState,
+    /// Width share of the AI chat pane, which sits left of the PR.
+    pub chat_ratio: f32,
+    pub prs: Load<Vec<SearchedPr>>,
+    pub prs_refreshing: bool,
+    /// Bumped whenever the PR list data changes; keys the memoized sidebar.
+    pub prs_version: u64,
+    pub list_filter: ListFilter,
+    pub pr_query: TextEdit,
+    pub url_input: TextEdit,
+    pub pr: Option<PrView>,
+    pub next_epoch: u64,
+    pub feed: Load<FeedList>,
+    pub feed_unread_only: bool,
+    pub models: Vec<ModelInfo>,
+    pub model: Option<ModelInfo>,
+    pub thinking: String,
+    pub open_select: Option<&'static str>,
+    pub actor: Option<GithubActor>,
+    pub user: Option<String>,
+    pub ste100: bool,
+    pub pending_pr: Option<String>,
+    pub model_picker: bool,
+    pub model_query: TextEdit,
+    pub model_seq: u64,
+    pub model_busy: bool,
+    pub model_error: Option<String>,
+    pub connected_providers: Option<u64>,
+    pub settings: crate::settings::Settings,
+    pub desktop: crate::desktop::Desktop,
+    pub font_input: TextEdit,
+    /// Installed monospace families, read once when Settings first opens.
+    pub mono_fonts: Option<Vec<String>>,
+    /// Targets for editor/diff accessors when no PR is open (handlers may outlive a PR by a frame).
+    pub scratch: TextEdit,
+    /// Bumped when a Markdown image finishes downloading.
+    pub images_version: u64,
+    pub update: crate::update::Update,
+    pub scratch_review: TextEdit,
+    pub fallback_diff: DiffState,
+    pub fallback_tree: TreeModel<FileNode<Change>>,
+}
+
+impl State {
+    pub fn new(handle: AppHandle<State>) -> State {
+        State {
+            handle,
+            api: None,
+            boot: Boot::Starting("Starting…".into()),
+            attached: false,
+            page: Page::Home,
+            before_settings: Page::Home,
+            sidebar: PaneState::new(300.0).range(220.0, 560.0),
+            inspector: PaneState::new(420.0).range(320.0, 820.0),
+            chat_ratio: 0.36,
+            prs: Load::Idle,
+            prs_refreshing: false,
+            prs_version: 0,
+            list_filter: ListFilter::Requested,
+            pr_query: TextEdit::new(""),
+            url_input: TextEdit::new(""),
+            pr: None,
+            next_epoch: 1,
+            feed: Load::Idle,
+            feed_unread_only: false,
+            models: Vec::new(),
+            model: None,
+            thinking: "medium".into(),
+            open_select: None,
+            actor: None,
+            user: None,
+            ste100: false,
+            pending_pr: None,
+            model_picker: false,
+            model_query: TextEdit::new(""),
+            model_seq: 0,
+            model_busy: false,
+            model_error: None,
+            connected_providers: None,
+            font_input: TextEdit::new(""),
+            mono_fonts: None,
+            settings: crate::settings::Settings::load(),
+            desktop: Default::default(),
+            scratch: TextEdit::new(""),
+            images_version: 0,
+            update: Default::default(),
+            scratch_review: TextEdit::new(""),
+            fallback_diff: DiffState::new(Vec::new()),
+            fallback_tree: FileTree::new().build(Vec::<(String, Change)>::new()),
+        }
+    }
+
+    pub fn api_base(&self) -> &str {
+        self.api.as_ref().map(|a| a.base.as_str()).unwrap_or("")
+    }
+
+    /// Runs `work` on the worker pool with the API client and lands `done` on the UI thread.
+    pub fn bg<T: Send + 'static>(
+        &self,
+        name: &str,
+        work: impl FnOnce(&Api) -> T + Send + 'static,
+        done: impl FnOnce(&mut State, T, &mut Tx) -> bool + Send + 'static,
+    ) {
+        let Some(api) = self.api.clone() else { return };
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn(name.to_owned(), move || {
+            let result = work(&api);
+            handle.update_if(move |s, tx| done(s, result, tx));
+        });
+    }
+
+    /// Like `bg`, but drops the result unless the same PR is still open.
+    pub fn bg_pr<T: Send + 'static>(
+        &self,
+        name: &str,
+        work: impl FnOnce(&Api) -> T + Send + 'static,
+        done: impl FnOnce(&mut PrView, T, &mut Tx) -> bool + Send + 'static,
+    ) {
+        let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
+        self.bg(name, work, move |s, r, tx| match s.pr.as_mut() {
+            Some(pr) if pr.epoch == epoch => done(pr, r, tx),
+            _ => false,
+        });
+    }
+
+    // --- startup ---------------------------------------------------------------------------
+
+    pub fn boot(handle: AppHandle<State>) {
+        let progress = handle.clone();
+        let _ = rune::task::spawn("sidecar", move || {
+            let result = crate::sidecar::start(|msg| {
+                let msg = msg.to_owned();
+                progress.update(move |s, _| s.boot = Boot::Starting(msg));
+            });
+            handle.update(move |s, tx| match result {
+                Ok(started) => {
+                    tx.instant();
+                    let _ = crate::images::API_BASE.set(started.api.base.clone());
+                    s.api = Some(Arc::new(started.api));
+                    s.attached = started.attached;
+                    s.boot = Boot::Ready;
+                    s.after_boot();
+                }
+                Err(e) => s.boot = Boot::Failed(e),
+            });
+        });
+    }
+
+    fn after_boot(&mut self) {
+        self.load_prs(false);
+        self.bg("user", |api| api.query::<Login>("user.current", Value::Null), |s, r, _| {
+            s.user = r.ok().map(|u| u.login);
+            true
+        });
+        self.bg("identity", |api| api.query::<Identity>("githubOutbox.identity", Value::Null), |s, r, _| {
+            s.actor = r.ok().and_then(|i| i.actor);
+            true
+        });
+        // Same resolution as the web app: the server's current selection (saved, or its default).
+        self.bg("models.current", |api| api.query::<ModelInfo>("models.current", Value::Null), |s, r, _| {
+            match r {
+                Ok(cur) => s.accept_model(cur),
+                Err(e) => s.model_error = Some(e),
+            }
+            true
+        });
+        // The first watch only records what exists; start it after the initial loads settle.
+        let h = self.handle.clone();
+        let _ = rune::task::spawn_after("watch-start", std::time::Duration::from_secs(15), move || {
+            h.update_if(|s, _| {
+                crate::desktop::watch(s);
+                false
+            });
+        });
+        // A PR from the command line or a `betterreview://` link that arrived during startup.
+        let launch = std::env::args().skip(1).find_map(|a| pr_from_link(&a));
+        if let Some(url) = self.pending_pr.take().or(launch) {
+            self.open_pr(url);
+        }
+    }
+
+    /// Opens a PR from a `betterreview://` link or a raw GitHub URL, queueing it until the server is up.
+    pub fn open_link(&mut self, link: &str) {
+        let Some(url) = pr_from_link(link) else { return };
+        self.handle.open();
+        if matches!(self.boot, Boot::Ready) {
+            self.open_pr(url);
+        } else {
+            self.pending_pr = Some(url);
+        }
+    }
+
+    // --- PR list ---------------------------------------------------------------------------
+
+    pub fn load_prs(&mut self, refresh: bool) {
+        if refresh {
+            self.prs_refreshing = true;
+        } else if !matches!(self.prs, Load::Ready(_)) {
+            self.prs = Load::Loading;
+        }
+        self.bg(
+            "prs",
+            move |api| {
+                if refresh {
+                    api.mutate::<PrList>("prs.refresh", Value::Null)
+                } else {
+                    api.query::<PrList>("prs.list", Value::Null)
+                }
+            },
+            |s, r, _| {
+                s.prs_refreshing = false;
+                match r {
+                    Ok(list) => {
+                        let urls: Vec<String> = list.prs.iter().filter(|p| p.ci_status.is_none()).map(|p| p.url.clone()).take(100).collect();
+                        s.prs = Load::Ready(list.prs);
+                        s.prs_version += 1;
+                        if !urls.is_empty() {
+                            s.load_ci(urls);
+                        }
+                    }
+                    Err(e) => {
+                        if !matches!(s.prs, Load::Ready(_)) {
+                            s.prs = Load::Failed(e);
+                        }
+                    }
+                }
+                true
+            },
+        );
+    }
+
+    fn load_ci(&mut self, urls: Vec<String>) {
+        self.bg(
+            "ci",
+            move |api| api.query::<HashMap<String, Option<CiStatus>>>("prs.ciStatusBatch", json!({ "urls": urls })),
+            |s, r, _| {
+                let (Ok(map), Load::Ready(prs)) = (r, &mut s.prs) else { return false };
+                for pr in prs.iter_mut() {
+                    if let Some(Some(ci)) = map.get(&pr.url) {
+                        pr.ci_status = Some(ci.clone());
+                    }
+                }
+                s.prs_version += 1;
+                true
+            },
+        );
+    }
+
+    pub fn visible_prs(&self) -> Vec<&SearchedPr> {
+        let Load::Ready(prs) = &self.prs else { return Vec::new() };
+        let q = self.pr_query.text.trim().to_lowercase();
+        prs.iter()
+            .filter(|p| match self.list_filter {
+                ListFilter::Requested => !p.is_author,
+                ListFilter::Mine => p.is_author,
+                ListFilter::All => true,
+            })
+            .filter(|p| {
+                q.is_empty()
+                    || p.title.to_lowercase().contains(&q)
+                    || p.repository.name_with_owner.to_lowercase().contains(&q)
+                    || p.author.login.to_lowercase().contains(&q)
+                    || p.number.to_string() == q.trim_start_matches('#')
+            })
+            .collect()
+    }
+
+    // --- PR -------------------------------------------------------------------------------
+
+    pub fn open_pr(&mut self, url: String) {
+        let url = canonical_pr_url(&url);
+        self.page = Page::Pr;
+        if self.pr.as_ref().is_some_and(|p| p.url == url) {
+            return;
+        }
+        let epoch = self.next_epoch;
+        self.next_epoch += 1;
+        let mut diff = DiffState::new(Vec::new());
+        diff.set_mode(self.settings.diff_mode());
+        self.pr = Some(PrView {
+            epoch,
+            url: url.clone(),
+            tab: PrTab::Changes,
+            core: Load::Loading,
+            extras: Load::Loading,
+            detail: Load::Loading,
+            scope: None,
+            mode: ViewMode::Original,
+            commit_diffs: HashMap::new(),
+            scope_loading: false,
+            reading: Load::Idle,
+            reading_open: true,
+            diff,
+            files: FileTree::new().build(Vec::<(String, Change)>::new()),
+            file_count: 0,
+            show_tree: true,
+            show_comments: !self.settings.hide_diff_comments,
+            selection: None,
+            composer: None,
+            inline_ask: None,
+            reply: None,
+            review_body: TextEdit::new(""),
+            conversation: TextEdit::new(""),
+            chat: Chat::new(),
+            hidden_ai: Vec::new(),
+            pending_writes: 0,
+            notice: None,
+            merge_busy: false,
+            open_select: None,
+            client_id: uuid(),
+        });
+        let u = url.clone();
+        self.bg_pr(
+            "pr.core",
+            move |api| {
+                api.query::<PrCore>("pr.core", json!({ "url": u }))
+            },
+            |pr, core, tx| {
+                tx.instant();
+                match core {
+                    Ok(core) => {
+                        // `FileDiff` is !Send (it shares sources via Rc), so parse here.
+                        pr.set_files(parse(&core.diff));
+                        pr.core = Load::Ready(core);
+                    }
+                    Err(e) => pr.core = Load::Failed(e),
+                }
+                true
+            },
+        );
+        self.refresh_extras();
+        self.refresh_detail();
+        self.start_session();
+        self.heartbeat_loop();
+    }
+
+    pub fn refresh_extras(&mut self) {
+        let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
+        self.bg_pr("pr.extras", move |api| api.query::<PrExtras>("pr.extras", json!({ "url": url })), |pr, r, _| {
+            pr.extras = match r {
+                Ok(x) => Load::Ready(x),
+                Err(e) => Load::Failed(e),
+            };
+            pr.sync_annotations();
+            true
+        });
+    }
+
+    pub fn refresh_detail(&mut self) {
+        let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
+        self.bg_pr("prDetail", move |api| api.query::<PrDetail>("prDetail.get", json!({ "url": url })), |pr, r, _| {
+            pr.detail = match r {
+                Ok(x) => Load::Ready(x),
+                Err(e) => Load::Failed(e),
+            };
+            true
+        });
+    }
+
+    pub fn refresh_pr(&mut self) {
+        let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
+        let u2 = url.clone();
+        self.bg_pr(
+            "prDetail.refresh",
+            move |api| api.mutate::<PrDetail>("prDetail.refresh", json!({ "url": u2 })),
+            |pr, r, _| {
+                if let Ok(d) = r {
+                    pr.detail = Load::Ready(d);
+                }
+                true
+            },
+        );
+        self.bg_pr(
+            "pr.core",
+            move |api| {
+                api.query::<PrCore>("pr.core", json!({ "url": url }))
+            },
+            |pr, core, _| {
+                if let Ok(core) = core {
+                    let changed = pr.core.ready().map(|c| c.head_sha != core.head_sha).unwrap_or(true);
+                    if changed && pr.scope.is_none() && pr.mode == ViewMode::Original {
+                        pr.set_files(parse(&core.diff));
+                    }
+                    pr.core = Load::Ready(core);
+                }
+                true
+            },
+        );
+        self.refresh_extras();
+    }
+
+    /// Keeps a visible-client lease on the GitHub outbox for this PR while it is open.
+    fn heartbeat_loop(&mut self) {
+        let Some(pr) = self.pr.as_ref() else { return };
+        let Some(scope) = pr.scope_json() else { return };
+        let epoch = pr.epoch;
+        let client = pr.client_id.clone();
+        let Some(api) = self.api.clone() else { return };
+        let handle = self.handle.clone();
+        let _ = rune::task::spawn_after("heartbeat", std::time::Duration::from_secs(0), move || {
+            let _ = api.mutate::<Value>("githubOutbox.heartbeat", json!({ "clientId": client, "scope": scope, "visible": true }));
+            handle.update_if(move |s, _| {
+                if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                    let h = s.handle.clone();
+                    let _ = rune::task::spawn_after("heartbeat-wait", std::time::Duration::from_secs(10), move || {
+                        h.update_if(move |s, _| {
+                            if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                                s.heartbeat_loop();
+                            }
+                            false
+                        });
+                    });
+                }
+                false
+            });
+        });
+    }
+
+    pub fn set_scope(&mut self, scope: Option<String>) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        if pr.scope == scope {
+            return;
+        }
+        pr.scope = scope.clone();
+        pr.reading = Load::Idle;
+        pr.composer = None;
+        pr.selection = None;
+        if pr.mode == ViewMode::Reading {
+            self.load_reading(false);
+            return;
+        }
+        self.show_scope_diff();
+        self.start_session();
+    }
+
+    fn show_scope_diff(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        match pr.scope.clone() {
+            None => {
+                if let Some(diff) = pr.core.ready().map(|c| c.diff.clone()) {
+                    pr.set_files(parse(&diff));
+                }
+            }
+            Some(sha) => {
+                if let Some(diff) = pr.commit_diffs.get(&sha) {
+                    let files = parse(diff);
+                    pr.set_files(files);
+                    return;
+                }
+                pr.scope_loading = true;
+                let url = pr.url.clone();
+                self.bg_pr(
+                    "pr.commitDiff",
+                    move |api| {
+                        let r = api.query::<Value>("pr.commitDiff", json!({ "url": url, "sha": sha }));
+                        r.map(|v| (sha, v.get("diff").and_then(Value::as_str).unwrap_or_default().to_owned()))
+                    },
+                    |pr, r, _| {
+                        pr.scope_loading = false;
+                        match r {
+                            Ok((sha, diff)) => {
+                                if pr.scope.as_deref() == Some(sha.as_str()) {
+                                    pr.set_files(parse(&diff));
+                                }
+                                pr.commit_diffs.insert(sha, diff);
+                            }
+                            Err(e) => pr.notice = Some((false, e)),
+                        }
+                        true
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: ViewMode) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        if pr.mode == mode {
+            return;
+        }
+        pr.mode = mode;
+        match mode {
+            ViewMode::Original => self.show_scope_diff(),
+            ViewMode::Reading => {
+                if let Some(r) = pr.reading.ready() {
+                    let files = parse(&r.smart_diff);
+                    pr.set_files(files);
+                } else if !pr.reading.is_loading() {
+                    self.load_reading(false);
+                }
+            }
+        }
+    }
+
+    pub fn load_reading(&mut self, force: bool) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        pr.reading = Load::Loading;
+        let url = pr.url.clone();
+        let sha = pr.scope.clone();
+        self.bg_pr(
+            "pr.readingDiff",
+            move |api| {
+                let mut input = json!({ "url": url });
+                if let Some(sha) = sha {
+                    input["sha"] = json!(sha);
+                }
+                if force {
+                    input["force"] = json!(true);
+                }
+                api.mutate::<ReadingDiff>("pr.readingDiff", input)
+            },
+            |pr, r, _| {
+                match r {
+                    Ok(r) => {
+                        if pr.mode == ViewMode::Reading {
+                            pr.set_files(parse(&r.smart_diff));
+                        }
+                        pr.reading = Load::Ready(r);
+                    }
+                    Err(e) => pr.reading = Load::Failed(e),
+                }
+                true
+            },
+        );
+    }
+
+    // --- AI review session -----------------------------------------------------------------
+
+    pub fn start_session(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(input) = pr.session_input() else {
+            // Core not loaded yet; retried once it is.
+            let epoch = pr.epoch;
+            let h = self.handle.clone();
+            let _ = rune::task::spawn_after("session-retry", std::time::Duration::from_millis(400), move || {
+                h.update_if(move |s, _| {
+                    if s.pr.as_ref().is_some_and(|p| p.epoch == epoch && !matches!(p.core, Load::Failed(_))) {
+                        s.start_session();
+                    }
+                    false
+                });
+            });
+            return;
+        };
+        pr.chat = Chat::new();
+        pr.chat.starting = true;
+        self.bg_pr(
+            "prReview.getOrCreateSession",
+            move |api| api.mutate::<SessionPayload>("prReview.getOrCreateSession", input),
+            |pr, r, _| {
+                pr.chat.starting = false;
+                match r {
+                    Ok(p) => pr.chat.session_id = Some(p.session.id),
+                    Err(e) => pr.chat.error = Some(e),
+                }
+                true
+            },
+        );
+        self.follow_when_ready();
+    }
+
+    fn follow_when_ready(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(session) = pr.chat.session_id.clone() else {
+            if pr.chat.starting {
+                let epoch = pr.epoch;
+                let h = self.handle.clone();
+                let _ = rune::task::spawn_after("follow-retry", std::time::Duration::from_millis(250), move || {
+                    h.update_if(move |s, _| {
+                        if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                            s.follow_when_ready();
+                        }
+                        false
+                    });
+                });
+            }
+            return;
+        };
+        if pr.chat.stop.is_some() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        pr.chat.stop = Some(stop.clone());
+        let epoch = pr.epoch;
+        let Some(api) = self.api.clone() else { return };
+        let (h1, h2) = (self.handle.clone(), self.handle.clone());
+        let sid = session.clone();
+        let _ = std::thread::Builder::new().name("review-events".into()).spawn(move || {
+            api.follow_review(
+                &sid,
+                stop,
+                move |snap| {
+                    let render = ChatRender::from_snapshot(&snap);
+                    let sid = snap.session_id.clone();
+                    h1.update_if(move |s, _| {
+                        let current = s.pr.as_ref().is_some_and(|pr| pr.epoch == epoch && pr.chat.session_id.as_deref() == Some(sid.as_str()));
+                        if !current {
+                            return false;
+                        }
+                        let was_running = s.pr.as_ref().and_then(|pr| pr.chat.render.as_ref()).is_some_and(|r| r.running);
+                        crate::desktop::chat_settled(s, was_running, &render);
+                        let pr = s.pr.as_mut().unwrap();
+                        pr.chat.render = Some(render);
+                        pr.chat.version += 1;
+                        pr.sync_annotations();
+                        true
+                    });
+                },
+                move |status| {
+                    h2.update_if(move |s, _| match s.pr.as_mut() {
+                        Some(pr) if pr.epoch == epoch => {
+                            pr.chat.status = status;
+                            true
+                        }
+                        _ => false,
+                    });
+                },
+            );
+        });
+        self.poll_checkout(session);
+    }
+
+    fn poll_checkout(&mut self, session: String) {
+        let sid = session.clone();
+        self.bg_pr(
+            "checkoutStatus",
+            move |api| api.query::<CheckoutStatus>("prReview.checkoutStatus", json!({ "sessionId": sid })),
+            move |pr, r, _| {
+                let state = r.map(|c| c.state).unwrap_or_default();
+                let done = state.is_empty() || state == "ready" || state == "failed" || state == "error";
+                pr.chat.checkout = state;
+                if !done {
+                    let epoch = pr.epoch;
+                    pr.after(1500, move |s| {
+                        if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                            s.poll_checkout(session);
+                        }
+                    });
+                }
+                true
+            },
+        );
+    }
+
+    pub fn model_intent(&self) -> Option<Value> {
+        let m = self.model.as_ref()?;
+        Some(json!({
+            "providerId": m.provider_id,
+            "modelId": m.model_id,
+            "variant": m.variant,
+            "thinkingLevel": if m.reasoning { self.thinking.as_str() } else { "off" },
+        }))
+    }
+
+    pub fn send_chat(&mut self, body: String) {
+        let model = self.model_intent();
+        let Some(pr) = self.pr.as_mut() else { return };
+        let body = body.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        let Some(session) = pr.chat.session_id.clone() else {
+            pr.chat.error = Some("The review session is still starting.".into());
+            return;
+        };
+        pr.chat.error = None;
+        pr.chat.input = TextEdit::new("");
+        let id = uuid();
+        self.bg_pr("review.send", move |api| api.review_send(&session, &body, &id, model), |pr, r, _| {
+            if let Err(e) = r {
+                pr.chat.error = Some(e);
+            }
+            true
+        });
+    }
+
+    pub fn start_review(&mut self, prompt: &str) {
+        let prompt = crate::prompts::with_ste(prompt, self.ste100);
+        self.send_chat(prompt);
+    }
+
+    pub fn abort_chat(&mut self) {
+        let Some(session) = self.pr.as_ref().and_then(|p| p.chat.session_id.clone()) else { return };
+        self.bg_pr("review.abort", move |api| api.review_abort(&session), |_, _, _| false);
+    }
+
+    pub fn compact_chat(&mut self) {
+        let Some(session) = self.pr.as_ref().and_then(|p| p.chat.session_id.clone()) else { return };
+        self.bg_pr("review.compact", move |api| api.review_compact(&session), |pr, r, _| {
+            if let Err(e) = r {
+                pr.chat.error = Some(e);
+            }
+            true
+        });
+    }
+
+    pub fn new_session(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(input) = pr.session_input() else { return };
+        pr.chat = Chat::new();
+        pr.chat.starting = true;
+        self.bg_pr("prReview.create", move |api| api.mutate::<SessionPayload>("prReview.create", input), |pr, r, _| {
+            pr.chat.starting = false;
+            match r {
+                Ok(p) => pr.chat.session_id = Some(p.session.id),
+                Err(e) => pr.chat.error = Some(e),
+            }
+            true
+        });
+        self.follow_when_ready();
+    }
+
+    fn accept_model(&mut self, model: ModelInfo) {
+        self.thinking = model.thinking_level.clone().unwrap_or_else(|| "off".into());
+        self.model = Some(model);
+        self.model_error = None;
+    }
+
+    /// `models.setCurrent`, as the web picker does; the server answers with the resolved model.
+    fn set_current(&mut self, input: Value) {
+        self.model_busy = true;
+        self.bg(
+            "models.setCurrent",
+            move |api| api.mutate::<SetModelResult>("models.setCurrent", input),
+            |s, r, _| {
+                s.model_busy = false;
+                match r {
+                    Ok(SetModelResult { model: Some(m) }) => s.accept_model(m),
+                    Ok(_) => {}
+                    Err(e) => s.model_error = Some(e),
+                }
+                true
+            },
+        );
+    }
+
+    pub fn choose_model(&mut self, model: &ModelInfo) {
+        let thinking = self.model.as_ref().and_then(|m| m.thinking_level.clone());
+        self.model_picker = false;
+        self.set_current(json!({ "providerId": model.provider_id, "modelId": model.model_id, "thinkingLevel": thinking }));
+    }
+
+    pub fn choose_variant(&mut self, variant: Option<String>) {
+        let Some(m) = self.model.clone() else { return };
+        self.set_current(json!({ "providerId": m.provider_id, "modelId": m.model_id, "variant": variant, "thinkingLevel": m.thinking_level }));
+    }
+
+    pub fn choose_thinking(&mut self, level: String) {
+        let Some(m) = self.model.clone() else { return };
+        self.thinking = level.clone();
+        self.set_current(json!({ "providerId": m.provider_id, "modelId": m.model_id, "variant": m.variant, "thinkingLevel": level }));
+    }
+
+    pub fn toggle_model_picker(&mut self) {
+        self.model_picker = !self.model_picker;
+        if self.model_picker {
+            let mut q = TextEdit::new("");
+            q.focused = true;
+            self.model_query = q;
+            self.search_models();
+        }
+    }
+
+    /// Server-side search over every provider's catalog (connected providers first, top 50).
+    pub fn search_models(&mut self) {
+        self.model_seq += 1;
+        let seq = self.model_seq;
+        let q = self.model_query.text.trim().to_owned();
+        self.bg("models.search", move |api| api.query::<ModelList>("models.search", json!({ "q": q })), move |s, r, _| {
+            if s.model_seq != seq {
+                return false;
+            }
+            if let Ok(list) = r {
+                s.models = list.models;
+                s.connected_providers = list.connected_providers_count;
+            }
+            true
+        });
+    }
+
+    // --- GitHub writes (durable outbox) ---------------------------------------------------
+
+    pub fn github_write(&mut self, action: Value, done: impl FnOnce(&mut PrView) + Send + 'static) {
+        let Some(actor) = self.actor.clone() else {
+            if let Some(pr) = self.pr.as_mut() {
+                pr.notice = Some((false, "GitHub identity is unknown; cannot write to GitHub yet.".into()));
+            }
+            return;
+        };
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(scope) = pr.scope_json() else { return };
+        pr.pending_writes += 1;
+        let command = json!({
+            "operationId": uuid(),
+            "scope": scope,
+            "expectedActor": actor,
+            "action": action,
+            "dependencies": [],
+        });
+        self.bg_pr(
+            "githubOutbox.enqueue",
+            move |api| {
+                let receipt = api.mutate::<OutboxReceipt>("githubOutbox.enqueue", command);
+                // Wait (bounded) for the background worker to deliver it.
+                let mut outcome = receipt.clone().map(|r| r.outcome.clone());
+                if let Ok(r) = &receipt {
+                    if r.outcome == "rejected" {
+                        let msg = r.error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| "GitHub rejected the change".into());
+                        return Err(msg);
+                    }
+                    for _ in 0..40 {
+                        std::thread::sleep(std::time::Duration::from_millis(750));
+                        let snap = api.query::<Value>("githubOutbox.snapshot", scope.clone());
+                        let Ok(snap) = snap else { break };
+                        let ops = snap.get("operations").and_then(Value::as_array).cloned().unwrap_or_default();
+                        let busy = ops.iter().any(|o| matches!(o.get("status").and_then(Value::as_str), Some("queued" | "inflight")));
+                        if let Some(err) = ops.iter().rev().find_map(|o| {
+                            (o.get("status").and_then(Value::as_str) == Some("retry-failed"))
+                                .then(|| o.pointer("/error/message").and_then(Value::as_str).unwrap_or("GitHub write failed").to_owned())
+                        }) {
+                            outcome = Err(err);
+                            break;
+                        }
+                        if !busy {
+                            break;
+                        }
+                    }
+                }
+                outcome
+            },
+            move |pr, r, _| {
+                pr.pending_writes = pr.pending_writes.saturating_sub(1);
+                match r {
+                    Ok(_) => {
+                        pr.notice = Some((true, "Synced to GitHub".into()));
+                        done(pr);
+                    }
+                    Err(e) => pr.notice = Some((false, e)),
+                }
+                true
+            },
+        );
+        self.after_write();
+    }
+
+    fn after_write(&mut self) {
+        let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
+        let h = self.handle.clone();
+        // Refresh comments once the write has had time to land.
+        for delay in [2500u64, 8000] {
+            let h = h.clone();
+            let _ = rune::task::spawn_after("after-write", std::time::Duration::from_millis(delay), move || {
+                h.update_if(move |s, _| {
+                    if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                        s.refresh_extras();
+                    }
+                    false
+                });
+            });
+        }
+    }
+
+    pub fn submit_composer(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(c) = pr.composer.as_ref() else { return };
+        let body = c.edit.text.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        let Some(head) = pr.head_sha() else { return };
+        let side = |s: Side| if s == Side::Old { "LEFT" } else { "RIGHT" };
+        let mut anchor = json!({ "path": c.path, "side": side(c.range.end.side), "line": c.range.end.line });
+        if c.range.start != c.range.end && c.range.start.side == c.range.end.side {
+            anchor["startLine"] = json!(c.range.start.line.min(c.range.end.line));
+            anchor["startSide"] = json!(side(c.range.start.side));
+            anchor["line"] = json!(c.range.start.line.max(c.range.end.line));
+        }
+        let action = json!({ "kind": "inline-comment", "expectedHeadSha": head, "anchor": anchor, "body": body });
+        self.github_write(action, |pr| {
+            pr.composer = None;
+            pr.sync_annotations();
+        });
+    }
+
+    pub fn submit_reply(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some((id, edit)) = pr.reply.as_ref() else { return };
+        let body = edit.text.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        let action = json!({ "kind": "reply", "target": { "source": "remote", "kind": "review-comment", "id": id }, "body": body });
+        self.github_write(action, |pr| pr.reply = None);
+    }
+
+    pub fn submit_conversation(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let body = pr.conversation.text.trim().to_owned();
+        if body.is_empty() {
+            return;
+        }
+        self.github_write(json!({ "kind": "issue-comment", "body": body }), |pr| pr.conversation = TextEdit::new(""));
+    }
+
+    pub fn submit_review(&mut self, kind: &str) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(head) = pr.head_sha() else { return };
+        let body = pr.review_body.text.trim().to_owned();
+        if kind != "approve" && body.is_empty() {
+            pr.notice = Some((false, "Write a review summary first.".into()));
+            return;
+        }
+        self.github_write(json!({ "kind": kind, "expectedHeadSha": head, "body": body }), |pr| {
+            pr.review_body = TextEdit::new("");
+        });
+        // Approval state lives in PR detail.
+        let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
+        let h = self.handle.clone();
+        let _ = rune::task::spawn_after("after-review", std::time::Duration::from_secs(5), move || {
+            h.update_if(move |s, _| {
+                if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                    s.refresh_detail();
+                }
+                false
+            });
+        });
+    }
+
+    pub fn merge(&mut self, action: MergeAction) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(detail) = pr.detail.ready() else { return };
+        let (Some(actor), Some(meta)) = (detail.actor.get().cloned(), detail.metadata.get()) else { return };
+        let input = json!({
+            "url": pr.url,
+            "requestId": uuid(),
+            "expectedActor": actor,
+            "expectedHeadSha": meta.head.sha,
+            "action": action,
+        });
+        pr.merge_busy = true;
+        self.bg_pr("prDetail.merge", move |api| api.mutate::<MergeAttempt>("prDetail.merge", input), |pr, r, _| {
+            pr.merge_busy = false;
+            pr.notice = Some(match r {
+                Ok(a) => (a.status == "succeeded", if a.message.is_empty() { a.status } else { a.message }),
+                Err(e) => (false, e),
+            });
+            true
+        });
+        let epoch = self.pr.as_ref().map(|p| p.epoch);
+        let h = self.handle.clone();
+        let _ = rune::task::spawn_after("after-merge", std::time::Duration::from_secs(4), move || {
+            h.update_if(move |s, _| {
+                if s.pr.as_ref().map(|p| p.epoch) == epoch {
+                    s.refresh_detail();
+                }
+                false
+            });
+        });
+    }
+
+    /// Opens the inline "Ask AI" box under the selected lines.
+    pub fn ask_inline(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(sel) = pr.selection else { return };
+        let path = pr.diff.files().get(sel.file).map(|f| f.path().to_owned()).unwrap_or_default();
+        let code = pr.diff.selected_text().unwrap_or_default();
+        let mut edit = TextEdit::new("");
+        edit.focused = true;
+        pr.inline_ask = Some(InlineAsk { range: sel, path, code, edit, question: None, submission_id: None, error: None });
+        pr.sync_annotations();
+    }
+
+    /// Sends the inline question to the review session with the selected code as context.
+    pub fn send_inline_ask(&mut self) {
+        let model = self.model_intent();
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(session) = pr.chat.session_id.clone() else {
+            if let Some(a) = pr.inline_ask.as_mut() {
+                a.error = Some("The review session is still starting.".into());
+            }
+            return;
+        };
+        let Some(a) = pr.inline_ask.as_mut() else { return };
+        let question = a.edit.text.trim().to_owned();
+        if question.is_empty() || a.question.is_some() {
+            return;
+        }
+        let (lo, hi) = (a.range.start.line.min(a.range.end.line), a.range.start.line.max(a.range.end.line));
+        let lines = if lo == hi { format!("line {lo}") } else { format!("lines {lo}–{hi}") };
+        let lang = a.path.rsplit('.').next().unwrap_or("");
+        let body = format!("About `{}` {lines}:\n\n```{lang}\n{}\n```\n\n{question}", a.path, a.code);
+        a.question = Some(question);
+        a.error = None;
+        let id = uuid();
+        self.bg_pr("review.send", move |api| api.review_send(&session, &body, &id, model), |pr, r, _| {
+            if let Some(a) = pr.inline_ask.as_mut() {
+                match r {
+                    Ok(v) => a.submission_id = v.get("submissionId").and_then(Value::as_str).map(str::to_owned),
+                    Err(e) => {
+                        a.error = Some(e);
+                        a.question = None;
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    pub fn ask_about_selection(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(sel) = pr.selection else { return };
+        let path = pr.diff.files().get(sel.file).map(|f| f.path().to_owned()).unwrap_or_default();
+        let code = pr.diff.selected_text().unwrap_or_default();
+        let (a, b) = (sel.start.line.min(sel.end.line), sel.start.line.max(sel.end.line));
+        let lines = if a == b { format!("line {a}") } else { format!("lines {a}–{b}") };
+        let lang = path.rsplit('.').next().unwrap_or("");
+        let prefix = format!("About `{path}` {lines}:\n\n```{lang}\n{code}\n```\n\n");
+        let mut edit = TextEdit::new(prefix.clone());
+        edit.set_caret(prefix.len());
+        edit.focused = true;
+        pr.chat.input = edit;
+        self.inspector.set_open(true);
+    }
+
+    // --- comment feed ---------------------------------------------------------------------
+
+    pub fn load_feed(&mut self, refresh: bool) {
+        if !matches!(self.feed, Load::Ready(_)) {
+            self.feed = Load::Loading;
+        }
+        let unread = self.feed_unread_only;
+        self.bg(
+            "feed",
+            move |api| {
+                if refresh {
+                    let _ = api.mutate::<Value>("commentFeed.refresh", Value::Null);
+                }
+                api.query::<FeedList>("commentFeed.list", json!({ "unreadOnly": unread, "limit": 300 }))
+            },
+            |s, r, _| {
+                s.feed = match r {
+                    Ok(f) => Load::Ready(f),
+                    Err(e) => Load::Failed(e),
+                };
+                true
+            },
+        );
+    }
+
+    pub fn mark_feed_read(&mut self, ids: Vec<String>) {
+        if let Load::Ready(feed) = &mut self.feed {
+            for item in feed.items.iter_mut().filter(|i| ids.contains(&i.id)) {
+                if item.read_at.is_none() {
+                    item.read_at = Some("now".into());
+                    feed.unread_count = feed.unread_count.saturating_sub(1);
+                }
+            }
+        }
+        self.bg("feed.read", move |api| api.mutate::<Value>("commentFeed.markRead", json!({ "ids": ids })), |_, _, _| false);
+    }
+
+    pub fn mark_all_feed_read(&mut self) {
+        if let Load::Ready(feed) = &mut self.feed {
+            for item in feed.items.iter_mut() {
+                item.read_at.get_or_insert_with(|| "now".into());
+            }
+            feed.unread_count = 0;
+        }
+        self.bg("feed.readAll", |api| api.mutate::<Value>("commentFeed.markAllRead", Value::Null), |_, _, _| false);
+    }
+}
+
+impl PrView {
+    pub fn head_sha(&self) -> Option<String> {
+        self.core.ready().map(|c| c.head_sha.clone()).filter(|s| !s.is_empty())
+    }
+
+    pub fn scope_json(&self) -> Option<Value> {
+        // The outbox's scope identity is lowercase (matches web/src/lib/github-pr-scope.ts).
+        let (owner, repo, number) = parse_pr_url(&self.url)?;
+        let (owner, repo) = (owner.to_lowercase(), repo.to_lowercase());
+        let url = format!("https://github.com/{owner}/{repo}/pull/{number}");
+        Some(json!({ "host": "github.com", "owner": owner, "repo": repo, "number": number, "url": url }))
+    }
+
+    fn session_input(&self) -> Option<Value> {
+        let core = self.core.ready()?;
+        let (owner, repo, number) = parse_pr_url(&self.url)?;
+        let files: Vec<String> = parse(&core.diff).iter().map(|f| f.path().to_owned()).collect();
+        let mut input = json!({ "prUrl": self.url, "prNumber": number, "repoOwner": owner, "repoName": repo, "files": files });
+        if let Some(sha) = &self.scope {
+            input["reviewMode"] = json!("commit");
+            input["commitSha"] = json!(sha);
+        }
+        Some(input)
+    }
+
+    fn after(&self, ms: u64, f: impl FnOnce(&mut State) + Send + 'static) {
+        // Scheduled through the app handle stored on State; PrView has none, so route via a
+        // thread-local set by the caller. Simpler: use a global handle slot.
+        if let Some(h) = HANDLE.get() {
+            let h = h.clone();
+            let _ = rune::task::spawn_after("after", std::time::Duration::from_millis(ms), move || {
+                h.update_if(move |s, _| {
+                    f(s);
+                    false
+                });
+            });
+        }
+    }
+
+    pub fn set_files(&mut self, files: Vec<FileDiff>) {
+        let files = order_files(files);
+        self.file_count = files.len();
+        let entries: Vec<(String, Change)> = files
+            .iter()
+            .map(|f| {
+                let status = match (f.text(Side::Old).is_some(), f.text(Side::New).is_some(), f.sole_side()) {
+                    (_, _, Some(Side::New)) => 'A',
+                    (_, _, Some(Side::Old)) => 'D',
+                    _ => 'M',
+                };
+                (f.path().to_owned(), Change { added: f.additions() as u32, removed: f.deletions() as u32, status })
+            })
+            .collect();
+        let mut tree = FileTree::new().build(entries);
+        tree.expand_all();
+        self.files = tree;
+        // Collapse what nobody reads: lockfiles, generated and very large files.
+        let collapse: Vec<usize> = files.iter().enumerate().filter(|(_, f)| should_collapse(f)).map(|(i, _)| i).collect();
+        self.diff.set_files(files);
+        for i in collapse {
+            self.diff.set_collapsed(i, true);
+        }
+        self.selection = None;
+        self.composer = None;
+        self.sync_annotations();
+    }
+
+    pub fn apply_order(&mut self, order: &[String]) {
+        let mut files: Vec<FileDiff> = self.diff.files().to_vec();
+        files.sort_by_key(|f| order.iter().position(|p| p == f.path()).unwrap_or(usize::MAX));
+        let collapsed: Vec<String> = (0..self.diff.files().len()).filter(|&i| self.diff.collapsed(i)).map(|i| self.diff.files()[i].path().to_owned()).collect();
+        self.diff.set_files(files);
+        for (i, f) in self.diff.files().to_vec().iter().enumerate() {
+            if collapsed.iter().any(|p| p == f.path()) {
+                self.diff.set_collapsed(i, true);
+            }
+        }
+        self.sync_annotations();
+    }
+
+    pub fn ai_annotations(&self) -> Vec<&AiAnnotation> {
+        self.chat.render.as_ref().map(|r| r.annotations.iter().filter(|a| !self.hidden_ai.contains(&a.id)).collect()).unwrap_or_default()
+    }
+
+    pub fn threads(&self) -> Vec<&PrComment> {
+        self.extras.ready().map(|x| x.comments.iter().filter(|c| c.in_reply_to_id.is_none()).collect()).unwrap_or_default()
+    }
+
+    pub fn replies(&self, root: u64) -> Vec<&PrComment> {
+        self.extras.ready().map(|x| x.comments.iter().filter(|c| c.in_reply_to_id == Some(root)).collect()).unwrap_or_default()
+    }
+
+    pub fn comment(&self, id: u64) -> Option<&PrComment> {
+        self.extras.ready()?.comments.iter().find(|c| c.id == id)
+    }
+
+    pub fn ai_annotation(&self, id: &str) -> Option<&AiAnnotation> {
+        self.chat.render.as_ref()?.annotations.iter().find(|a| a.id == id)
+    }
+
+    /// Rebuilds the diff's inline rows: GitHub threads, AI findings, and the open composer.
+    pub fn sync_annotations(&mut self) {
+        let mut out = Vec::new();
+        let in_full_scope = self.scope.is_none();
+        for c in self.threads().into_iter().filter(|_| self.show_comments) {
+            let Some(line) = c.line else { continue };
+            // GitHub anchors comments against the PR head; commit-scoped diffs can't place them.
+            if !in_full_scope && self.mode == ViewMode::Original {
+                continue;
+            }
+            if let Some(file) = self.diff.file_index(&c.path) {
+                let side = if c.side == "LEFT" { Side::Old } else { Side::New };
+                out.push(Annotation::new(file, LineRef::new(side, line), format!("gh:{}", c.id)));
+            }
+        }
+        for a in self.ai_annotations() {
+            if let Some(file) = self.diff.file_index(&a.file) {
+                out.push(Annotation::new(file, LineRef::new(Side::New, a.line), a.id.clone()));
+            }
+        }
+        // Inline actions under the selected lines, unless a composer or question is open there.
+        if let Some(sel) = self.selection {
+            let busy = self.composer.as_ref().is_some_and(|c| c.range == sel) || self.inline_ask.as_ref().is_some_and(|a| a.range == sel);
+            if !busy {
+                out.push(Annotation::new(sel.file, sel.end, "sel-actions"));
+            }
+        }
+        if let Some(a) = &self.inline_ask {
+            out.push(Annotation::new(a.range.file, a.range.end, "inline-ask"));
+        }
+        if let Some(c) = &self.composer {
+            out.push(Annotation::new(c.range.file, c.range.end, "composer"));
+        }
+        self.diff.set_annotations(out);
+    }
+}
+
+pub static HANDLE: std::sync::OnceLock<AppHandle<State>> = std::sync::OnceLock::new();
+
+fn order_files(files: Vec<FileDiff>) -> Vec<FileDiff> {
+    // GitHub's order is alphabetical by path already; keep it.
+    files
+}
+
+fn should_collapse(f: &FileDiff) -> bool {
+    let p = f.path();
+    let name = p.rsplit('/').next().unwrap_or(p);
+    let lock = matches!(
+        name,
+        "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock" | "Cargo.lock" | "bun.lock" | "bun.lockb" | "poetry.lock" | "Gemfile.lock" | "go.sum" | "composer.lock" | "uv.lock"
+    );
+    lock || p.contains("/generated/") || p.ends_with(".min.js") || p.ends_with(".snap") || f.additions() + f.deletions() > 3000
+}
+
+pub fn parse_pr_url(url: &str) -> Option<(String, String, u64)> {
+    let rest = url.split("github.com/").nth(1)?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.to_owned();
+    let repo = parts.next()?.to_owned();
+    if parts.next()? != "pull" {
+        return None;
+    }
+    let number = parts.next()?.split(['#', '?']).next()?.parse().ok()?;
+    Some((owner, repo, number))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                match s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Accepts `betterreview://open?url=<encoded PR URL>`, `betterreview://open/<PR URL>`, a raw
+/// `https://github.com/o/r/pull/N` URL, or `o/r#N`.
+pub fn pr_from_link(link: &str) -> Option<String> {
+    let link = link.trim();
+    let decoded = percent_decode(link);
+    if let Some(i) = decoded.find("github.com/") {
+        let candidate = format!("https://{}", &decoded[i..]);
+        if parse_pr_url(&candidate).is_some() {
+            return Some(canonical_pr_url(&candidate));
+        }
+    }
+    // Shorthand: owner/repo#123 or owner/repo/pull/123
+    let tail = decoded.rsplit("url=").next().unwrap_or(&decoded);
+    let tail = tail.trim_start_matches("betterreview://").trim_start_matches("open/").trim_start_matches("open?");
+    if let Some((repo, num)) = tail.split_once('#') {
+        if repo.matches('/').count() == 1 && num.chars().all(|c| c.is_ascii_digit()) && !num.is_empty() {
+            return Some(format!("https://github.com/{repo}/pull/{num}"));
+        }
+    }
+    None
+}
+
+pub fn canonical_pr_url(url: &str) -> String {
+    match parse_pr_url(url.trim()) {
+        Some((o, r, n)) => format!("https://github.com/{o}/{r}/pull/{n}"),
+        None => url.trim().to_owned(),
+    }
+}
+
+pub fn open_external(url: &str) {
+    let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(cmd).arg(url).spawn();
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::pr_from_link;
+
+    #[test]
+    fn parses_links() {
+        let want = Some("https://github.com/acme/widgets/pull/17369".to_string());
+        assert_eq!(pr_from_link("betterreview://open?url=https%3A%2F%2Fgithub.com%2Facme%2Fwidgets%2Fpull%2F17369"), want);
+        assert_eq!(pr_from_link("betterreview://open?url=https://github.com/acme/widgets/pull/17369/files"), want);
+        assert_eq!(pr_from_link("betterreview://open/https://github.com/acme/widgets/pull/17369"), want);
+        assert_eq!(pr_from_link("https://github.com/acme/widgets/pull/17369#discussion_r1"), want);
+        assert_eq!(pr_from_link("  github.com/acme/widgets/pull/17369 "), want);
+        assert_eq!(pr_from_link("betterreview://open?url=acme/widgets%2317369"), want);
+        assert_eq!(pr_from_link("betterreview://open?url=nonsense"), None);
+    }
+}

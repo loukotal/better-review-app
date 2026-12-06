@@ -1,0 +1,27 @@
+[package]
+name = "better-review-desktop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "better-review"
+path = "src/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "6787ae435c73d892819f2034c6ceef9c20f629a3" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6787ae435c73d892819f2034c6ceef9c20f629a3", features = ["markdown", "mermaid"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "6787ae435c73d892819f2034c6ceef9c20f629a3" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "6787ae435c73d892819f2034c6ceef9c20f629a3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Plain HTTP to the localhost sidecar only: no TLS stack.
+# rustls: Markdown images outside GitHub attachments are fetched over https.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+regex = "1"
+sha2 = "0.10"
+libc = "0.2"
+
+[features]
+# Rune's headless agent tooling (--snap/--script/--tree) in release builds.
+tooling = ["rune/tooling"]

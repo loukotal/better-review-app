@@ -1,0 +1,623 @@
+//! Views. `view` is the root; each pane lives in its own module.
+
+mod chat;
+mod feed;
+mod pr;
+mod settings;
+
+use std::borrow::Cow;
+
+use rune::{Color, Cx, El, KeyEvent, Tx, col, el, row, text};
+use rune_kit::shell::{PaneMotion, SidebarToggle, SplitView, Toolbar};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, TextInput};
+
+use crate::state::{Boot, ListFilter, Load, Page, State};
+use crate::types::SearchedPr;
+
+/// The AI chat pane, for the pop-out window.
+pub fn chat_view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
+    chat::view(s, k, layer)
+}
+
+thread_local! {
+    /// The syntax palette for this frame's code (set by each window's view).
+    static SYNTAX: std::cell::RefCell<Option<rune_kit::syntax::SyntaxTheme>> = const { std::cell::RefCell::new(None) };
+    static KIT: std::cell::RefCell<Option<&'static Kit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sets this frame's code palette from the settings; call at the top of every window's view.
+pub fn set_syntax(s: &State, k: &'static Kit) {
+    let theme = crate::settings::syntax_theme(&s.settings, k);
+    SYNTAX.with_borrow_mut(|t| *t = Some(theme));
+    KIT.with_borrow_mut(|slot| *slot = Some(k));
+}
+
+pub fn syntax(k: &Kit) -> rune_kit::syntax::SyntaxTheme {
+    SYNTAX.with_borrow(|t| t.clone()).unwrap_or_else(|| rune_kit::syntax::SyntaxTheme::from_kit(k))
+}
+
+/// Markdown in this frame's kit and code palette.
+pub fn md_k(src: impl Into<String>) -> rune_kit::Markdown {
+    let style = KIT.with_borrow(|k| k.map(|k| rune_kit::MarkdownStyle::from_kit(k).syntax_theme(syntax(k))));
+    let m = rune_kit::Markdown::new(src);
+    match style {
+        Some(st) => m.style(st),
+        None => m,
+    }
+}
+
+thread_local! {
+    /// The open PR's changed files (keyed by PR URL and count), for file links in Markdown.
+    static FILES: std::cell::RefCell<(String, std::rc::Rc<Vec<String>>)> = Default::default();
+}
+
+/// Records the open PR's file paths for `md_pr`; cheap when nothing changed.
+pub fn set_files(s: &State) {
+    let Some(p) = s.pr.as_ref() else { return };
+    let files = p.diff.files();
+    let key = format!("{}#{}", p.url, files.len());
+    FILES.with_borrow_mut(|f| {
+        if f.0 != key {
+            *f = (key, std::rc::Rc::new(files.iter().map(|d| d.path().to_owned()).collect()));
+        }
+    });
+}
+
+/// `path`, `path:12`, `path:12-14`, `path:12:3` or `path#L12` in inline code, when `path` (or a
+/// suffix of it) is a file in the PR: the full path and line (0 = none).
+pub fn file_ref(code: &str, files: &[String]) -> Option<(String, u32)> {
+    let code = code.trim();
+    if code.is_empty() || code.contains(char::is_whitespace) {
+        return None;
+    }
+    let (path, line) = match code.split_once("#L") {
+        Some((p, l)) => (p, l),
+        None => match code.split_once(':') {
+            Some((p, l)) => (p, l),
+            None => (code, ""),
+        },
+    };
+    let line: u32 = line.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let path = path.trim_start_matches("./");
+    let full = files.iter().find(|f| f.as_str() == path).or_else(|| {
+        path.contains('/').then(|| files.iter().find(|f| f.ends_with(&format!("/{path}")))).flatten()
+    })?;
+    Some((full.clone(), line))
+}
+
+/// Markdown for PR text: images load, links open in the browser, and inline code naming a
+/// changed file (optionally with a line) jumps to it in the diff.
+pub fn md_pr(src: impl Into<String>) -> rune_kit::Markdown {
+    let files = FILES.with_borrow(|f| f.1.clone());
+    let color = KIT.with_borrow(|k| k.map(|k| k.c.text_accent)).unwrap_or(Color::WHITE);
+    md_k(src)
+        .images(crate::images::get)
+        .code_link(color, move |code| file_ref(code, &files).map(|(p, l)| format!("br-file:{l}:{p}")))
+        .on_link_tx(open_md_link)
+}
+
+fn open_md_link(s: &mut State, url: &str, tx: &mut Tx) {
+    if let Some((line, path)) = url.strip_prefix("br-file:").and_then(|r| r.split_once(':')) {
+        pr::jump_to(s, path, line.parse().unwrap_or(0), tx);
+    } else if crate::state::pr_from_link(url).is_some() && !url.contains("/files") {
+        s.open_link(url);
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        crate::state::open_external(url);
+    }
+}
+
+pub fn kit(s: &State, cx: &Cx<State>) -> &'static Kit {
+    crate::settings::kit(s.settings.theme(), cx.system_dark())
+}
+
+pub fn label(s: impl Into<String>, style: rune::TextStyle, color: Color) -> El {
+    text(s.into()).font(style).color(color)
+}
+
+pub fn spacer() -> El {
+    row().grow(1.0)
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let k = kit(s, cx);
+    set_syntax(s, k);
+    set_files(s);
+    match &s.boot {
+        Boot::Ready => {}
+        Boot::Starting(msg) => return boot_screen(k, msg, None),
+        Boot::Failed(err) => return boot_screen(k, "Could not start the review server", Some(err)),
+    }
+    let mut layer = Vec::new();
+    let main = match s.page {
+        Page::Pr if s.pr.is_some() => pr::view(s, k, &mut layer),
+        Page::Feed => feed::view(s, k),
+        Page::Settings => settings::view(s, k),
+        _ => home(s, k),
+    };
+    let title = match (s.page, s.pr.as_ref()) {
+        (Page::Pr, Some(pr)) => pr
+            .core
+            .ready()
+            .map(|c| format!("{}/{} #{}", c.info.owner, c.info.repo, c.info.number()))
+            .unwrap_or_else(|| pr.url.trim_start_matches("https://github.com/").to_owned()),
+        (Page::Feed, _) => "Comment feed".into(),
+        (Page::Settings, _) => "Settings".into(),
+        _ => "Better Review".into(),
+    };
+    let mut toolbar = Toolbar::new().title(title);
+    if s.page == Page::Pr && s.pr.is_some() {
+        let ai = if s.desktop.chat_popped {
+            Button::new("AI Review ↗").on_press_tx(|s: &mut State, tx: &mut Tx| crate::desktop::pop_out_chat(s, tx))
+        } else {
+            Button::new(if s.inspector.is_open() { "Hide AI" } else { "AI Review" }).on_press(|s: &mut State| s.inspector.toggle())
+        };
+        toolbar = toolbar.trailing(ai.variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘I").build(k).key("toggle-ai"));
+    }
+    // The AI chat sits left of the PR (sidebar | chat | PR), in a resizable split.
+    let chat_open = s.page == Page::Pr && s.pr.is_some() && !s.desktop.chat_popped && s.inspector.is_open();
+    let main = if chat_open {
+        // Overlays (open selects) must land in `layer` every frame, so only memoize when closed.
+        let chat_version = chat::version(s) ^ (k as *const Kit as u64);
+        let chat = if s.open_select.is_none() { rune::memo("chat-memo", chat_version, || chat::view(s, k, &mut layer)) } else { chat::view(s, k, &mut layer) };
+        let chat = col().h_full().min_h(0.0).w_full().fill(k.c.bg_base).child(chat.grow(1.0).min_h(0.0)).key("chat-pane");
+        rune_kit::SplitPane::horizontal(s.chat_ratio, chat, main.key("main"))
+            .key("agent-split")
+            .min_sizes(320.0, 520.0)
+            .label("Resize AI chat")
+            .on_change(|s: &mut State, r| s.chat_ratio = r)
+            .on_double_press(|s: &mut State| s.chat_ratio = 0.36)
+            .build(k)
+    } else {
+        main.key("main")
+    };
+    let split = SplitView::new(main)
+        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, rune::memo("sidebar-memo", sidebar_version(s) ^ (k as *const Kit as u64), || sidebar(s, k)))
+        .toolbar(toolbar)
+        .titlebar_inset(cx.titlebar_inset())
+        .sidebar_toggle(SidebarToggle::new().in_header())
+        .pane_motion(PaneMotion::new())
+        .reduced_motion(cx.is_reduced_motion());
+    rune_kit::root(split.build(k), layer)
+}
+
+#[cfg(test)]
+mod file_ref_tests {
+    #[test]
+    fn finds_changed_files() {
+        let files = vec!["functions/src/a/b.service.ts".to_string(), "ui/src/x.tsx".to_string()];
+        let f = |c| super::file_ref(c, &files);
+        assert_eq!(f("functions/src/a/b.service.ts:15"), Some(("functions/src/a/b.service.ts".into(), 15)));
+        assert_eq!(f("ui/src/x.tsx"), Some(("ui/src/x.tsx".into(), 0)));
+        assert_eq!(f("a/b.service.ts:3-9"), Some(("functions/src/a/b.service.ts".into(), 3)));
+        assert_eq!(f("ui/src/x.tsx#L31"), Some(("ui/src/x.tsx".into(), 31)));
+        assert_eq!(f("b.service.ts"), None);
+        assert_eq!(f("user.paymentAccountId"), None);
+    }
+}
+
+pub fn edit_hash(e: &rune::TextEdit, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    (&e.text, e.anchor, e.focus, e.focused).hash(h);
+}
+
+fn sidebar_version(s: &State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (s.prs_version, s.list_filter as u8, s.page as u8, s.prs_refreshing, s.pr.as_ref().map(|p| p.url.as_str())).hash(&mut h);
+    (s.desktop.version, s.desktop.unread, matches!(s.prs, Load::Loading), s.feed.ready().map(|f| f.unread_count)).hash(&mut h);
+    edit_hash(&s.pr_query, &mut h);
+    edit_hash(&s.url_input, &mut h);
+    (s.settings.theme().id, s.settings.appearance(), &s.settings.code_theme).hash(&mut h);
+    h.finish()
+}
+
+fn boot_screen(k: &Kit, msg: &str, err: Option<&String>) -> El {
+    let c = &k.c;
+    let mut body = col().gap(14.0).items_center().max_w(560.0).child(label("Better Review", k.ty.body_medium, c.text_strong));
+    match err {
+        None => {
+            body = body.child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(label(msg, k.ty.ui, c.text_muted)));
+        }
+        Some(err) => {
+            body = body
+                .child(Callout::danger().title(msg.to_owned()).description(err.clone()).build(k))
+                .child(Button::new("Retry").variant(ButtonVariant::Contrast).on_press_tx(|s: &mut State, _| {
+                    s.boot = Boot::Starting("Starting…".into());
+                    State::boot(s.handle.clone());
+                }).build(k));
+        }
+    }
+    col().w_full().h_full().center().fill(c.bg_base).padding(24.0).child(body)
+}
+
+fn home(s: &State, k: &Kit) -> El {
+    let c = &k.c;
+    let input = TextInput::new(&s.url_input).width(None)
+        .placeholder("Paste a GitHub pull request URL and press Enter")
+        .on_edit(|s: &mut State| &mut s.url_input)
+        .on_submit(|s: &mut State, _| {
+            let url = s.url_input.text.trim().to_owned();
+            if !url.is_empty() {
+                s.url_input = rune::TextEdit::new("");
+                s.open_pr(url);
+            }
+        })
+        .build(k)
+        .w(520.0);
+    let count = match &s.prs {
+        Load::Ready(prs) => format!("{} open pull requests involve you", prs.len()),
+        Load::Loading => "Loading pull requests…".into(),
+        Load::Failed(e) => e.clone(),
+        Load::Idle => String::new(),
+    };
+    col()
+        .w_full()
+        .h_full()
+        .center()
+        .gap(14.0)
+        .fill(c.bg_base)
+        .child(label("Pick a pull request to review", k.ty.body_medium, c.text_strong))
+        .child(label(count, k.ty.ui, c.text_muted))
+        .child(input)
+        .child(label(if s.attached { "Connected to a running better-review server" } else { "Review server running locally" }, k.ty.small, c.text_faint))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------------------------
+
+const ROW_H: f32 = 58.0;
+
+fn sidebar(s: &State, k: &'static Kit) -> El {
+    let c = &k.c;
+    let nav = |name: &str, page: Page, badge: Option<String>| {
+        let active = s.page == page || (page == Page::Home && s.page == Page::Pr);
+        let mut r = row()
+            .key(format!("nav-{name}"))
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .radius(k.radius.sm)
+            .items_center()
+            .gap(8.0)
+            .role("button")
+            .focusable(true)
+            .fill(if active { c.surface_raised_base } else { Color::TRANSPARENT })
+            .child(label(name, k.ty.ui_medium, if active { c.text_strong } else { c.text_base }).grow(1.0));
+        if let Some(b) = badge {
+            r = r.child(Badge::new(b).variant(BadgeVariant::Accent).build(k));
+        }
+        r.on_press(move |s: &mut State| {
+            s.page = page;
+            if page == Page::Settings {
+                open_settings(s);
+            }
+            if page == Page::Feed && !matches!(s.feed, Load::Ready(_)) {
+                s.load_feed(false);
+            }
+        })
+    };
+    let unread = Some(s.feed.ready().map(|f| f.unread_count).unwrap_or(0).max(s.desktop.unread)).filter(|n| *n > 0).map(|n| n.to_string());
+    let filter = SegmentedControl::new(&["Review", "Mine", "All"], Some(s.list_filter as usize))
+        .width(None)
+        .on_pick(|s: &mut State, i, _| {
+            s.list_filter = [ListFilter::Requested, ListFilter::Mine, ListFilter::All][i];
+        })
+        .build(k);
+    let search = TextInput::new(&s.pr_query).width(None).placeholder("Filter pull requests").on_edit(|s: &mut State| &mut s.pr_query).build(k);
+    let url = TextInput::new(&s.url_input).width(None)
+        .placeholder("Open PR by URL…")
+        .on_edit(|s: &mut State| &mut s.url_input)
+        .on_submit(|s: &mut State, _| {
+            let url = s.url_input.text.trim().to_owned();
+            if !url.is_empty() {
+                s.url_input = rune::TextEdit::new("");
+                s.open_pr(url);
+            }
+        })
+        .build(k);
+    let list: El = match &s.prs {
+        Load::Ready(_) => {
+            let n = s.visible_prs().len();
+            if n == 0 {
+                col().w_full().padding(16.0).child(label("Nothing here", k.ty.ui, c.text_faint))
+            } else {
+                col().key("pr-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).child(col().key("pr-list-rows").w_full().growth(rune::GrowthSpec::default()).virtual_rows(
+                    n,
+                    ROW_H,
+                    |s: &State, i| Cow::Owned(s.visible_prs().get(i).map(|p| p.url.clone()).unwrap_or_default()),
+                    move |s: &State, i| match s.visible_prs().get(i) {
+                        Some(p) => pr_row(s, k, p),
+                        None => el(),
+                    },
+                ))
+            }
+        }
+        Load::Loading | Load::Idle => row().padding(16.0).gap(8.0).child(Spinner::new().build(k)).child(label("Loading", k.ty.ui, c.text_muted)),
+        Load::Failed(e) => col().padding(12.0).child(Callout::danger().title("Could not load pull requests").description(e.clone()).build(k)),
+    };
+    let refresh = Button::new(if s.prs_refreshing { "Refreshing…" } else { "Refresh" })
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| s.load_prs(true))
+        .build(k);
+    col()
+        .key("sidebar")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(8.0)
+        .px(8.0)
+        .pb(8.0)
+        .child(nav("Pull requests", Page::Home, None))
+        .child(nav("Comment feed", Page::Feed, unread))
+        .child(url)
+        .child(row().w_full().gap(6.0).items_center().child(filter.grow(1.0)).child(refresh))
+        .child(search)
+        .child(list)
+        .child(update_pill(s, k))
+        .child(nav("Settings", Page::Settings, None))
+}
+
+/// "Update to vX" above Settings once a newer release is out.
+fn update_pill(s: &State, k: &'static Kit) -> El {
+    use crate::update::Update;
+    let c = &k.c;
+    match &s.update {
+        Update::Available(r) => Button::new(format!("Update to v{}", r.version))
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .on_press(crate::update::install)
+            .build(k)
+            .key("update-pill")
+            .w_full(),
+        Update::Installing(r) => row()
+            .key("update-pill")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .items_center()
+            .child(Spinner::new().size(12.0).build(k))
+            .child(label(format!("Installing v{}…", r.version), k.ty.small, c.text_muted)),
+        Update::Failed(e, Some(_)) => col()
+            .key("update-pill")
+            .w_full()
+            .px(10.0)
+            .gap(2.0)
+            .child(label("Update failed", k.ty.small_medium, c.danger.icon))
+            .child(label(e.clone(), k.ty.small, c.text_faint).wrap())
+            .on_press(|s: &mut State| {
+                s.page = Page::Settings;
+            }),
+        _ => el(),
+    }
+}
+
+pub fn ci_color(k: &Kit, state: &str) -> Color {
+    match state {
+        "SUCCESS" | "success" => k.c.success.icon,
+        "FAILURE" | "ERROR" | "failure" | "timed_out" | "cancelled" | "action_required" => k.c.danger.icon,
+        "PENDING" | "EXPECTED" | "pending" | "in_progress" | "queued" => k.c.warning.icon,
+        _ => k.c.icon_faint,
+    }
+}
+
+pub fn dot(color: Color, size: f32) -> El {
+    el().size(size, size).radius(size / 2.0).fill(color)
+}
+
+fn pr_row(s: &State, k: &'static Kit, p: &SearchedPr) -> El {
+    let c = &k.c;
+    let selected = s.pr.as_ref().is_some_and(|x| x.url == p.url) && s.page == Page::Pr;
+    let url = p.url.clone();
+    let mut meta = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(label(format!("{} #{}", p.repository.name, p.number), k.ty.small, c.text_muted).truncate())
+        .child(label(format!("· {}", p.author.login), k.ty.small, c.text_faint).truncate());
+    meta = meta.child(spacer());
+    meta = meta
+        .child(label(format!("+{}", p.additions), k.ty.small, c.success.icon))
+        .child(label(format!("−{}", p.deletions), k.ty.small, c.danger.icon));
+    if let Some(ci) = &p.ci_status {
+        meta = meta.child(dot(ci_color(k, &ci.state), 7.0).help(format!("CI {} ({}/{})", ci.state.to_lowercase(), ci.passed, ci.total)));
+    }
+    let mut title = row().w_full().gap(6.0).items_center();
+    if p.is_draft {
+        title = title.child(Badge::new("Draft").variant(BadgeVariant::Subtle).build(k));
+    }
+    match p.my_review_state.as_deref().or(p.review_decision.as_deref()) {
+        Some("APPROVED") => title = title.child(dot(c.success.icon, 7.0).help("Approved")),
+        Some("CHANGES_REQUESTED") => title = title.child(dot(c.danger.icon, 7.0).help("Changes requested")),
+        _ => {}
+    }
+    title = title.child(label(p.title.clone(), k.ty.ui_medium, if selected { c.text_strong } else { c.text_base }).truncate().grow(1.0));
+    match s.desktop.prereview.get(&p.url) {
+        Some(crate::desktop::PreReview::Running) => title = title.child(Badge::new("AI …").variant(BadgeVariant::Subtle).build(k).help("AI review running")),
+        Some(crate::desktop::PreReview::Done { findings }) => {
+            let help = match findings {
+                1 => "AI review finished: 1 finding".to_string(),
+                n => format!("AI review finished: {n} findings"),
+            };
+            title = title.child(Badge::new(format!("AI {findings}")).variant(BadgeVariant::Accent).build(k).help(help))
+        }
+        Some(crate::desktop::PreReview::Failed(e)) => title = title.child(start_ai_button(k, &p.url, "AI ↻", format!("AI review failed: {e}. Click to retry"))),
+        None => title = title.child(start_ai_button(k, &p.url, "AI ▸", "Start an AI review in the background".to_string())),
+    }
+    col()
+        .key(format!("pr-{}", p.url))
+        .w_full()
+        .h(ROW_H - 4.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(4.0)
+        .radius(k.radius.md)
+        .role("button")
+        .focusable(true)
+        .label(p.title.clone())
+        .fill(if selected { c.surface_raised_base } else { Color::TRANSPARENT })
+        .hover_fill(c.surface_hover)
+        .child(title)
+        .child(meta)
+        .on_press(move |s: &mut State| s.open_pr(url.clone()))
+}
+
+/// The PR row's "start AI review" button.
+fn start_ai_button(k: &'static Kit, url: &str, text: &str, help: String) -> El {
+    let key = format!("start-ai-{}", url_key(url));
+    let url = url.to_owned();
+    Button::new(text)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| crate::desktop::start_review_from_list(s, url.clone()))
+        .build(k)
+        .key(key)
+        .help(help)
+}
+
+fn url_key(url: &str) -> String {
+    url.trim_start_matches("https://github.com/").replace('/', "-")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------------------------
+
+/// Shows Settings, listing the installed monospace fonts the first time.
+pub fn open_settings(s: &mut State) {
+    if s.page != Page::Settings {
+        s.before_settings = s.page;
+    }
+    s.page = Page::Settings;
+    if s.mono_fonts.is_none() {
+        let mut fonts: Vec<String> = rune::text::installed_families().iter().filter(|f| f.monospace() && !f.name().to_lowercase().contains("emoji")).map(|f| f.name().to_owned()).collect();
+        if !fonts.iter().any(|f| f == crate::settings::DEFAULT_CODE_FONT) {
+            fonts.insert(0, crate::settings::DEFAULT_CODE_FONT.to_owned());
+        }
+        s.mono_fonts = Some(fonts);
+    }
+}
+
+/// Esc in the diff: closes the comment box, then the Ask AI box, then clears the selection.
+pub fn close_inline(s: &mut State) -> bool {
+    let Some(p) = s.pr.as_mut().filter(|_| s.page == Page::Pr) else { return false };
+    if p.composer.is_some() {
+        p.composer = None;
+    } else if p.inline_ask.is_some() {
+        p.inline_ask = None;
+    } else if p.selection.is_some() {
+        p.selection = None;
+    } else {
+        return false;
+    }
+    p.sync_annotations();
+    true
+}
+
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // ⌘B (and Rune's ⇧⌘B / ⌃S) shows or hides the PR list.
+    if (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt) || rune_kit::shell::is_sidebar_toggle(ev) {
+        s.sidebar.toggle();
+        return true;
+    }
+    // ⇧⌘E shows or hides the changed-files tree.
+    if ev.is_command('e') && ev.mods.shift {
+        if let Some(p) = s.pr.as_mut() {
+            p.show_tree = !p.show_tree;
+        }
+        return true;
+    }
+    // ⌘, opens Settings, as in every Mac app, and closes it again.
+    if ev.is_command(',') {
+        if s.page == Page::Settings {
+            s.page = if s.before_settings == Page::Pr && s.pr.is_none() { Page::Home } else { s.before_settings };
+        } else {
+            open_settings(s);
+        }
+        return true;
+    }
+    if ev.is_command('c') && ev.mods.shift && s.page == Page::Pr {
+        pr::toggle_comments(s);
+        return true;
+    }
+    if ev.key == rune::Key::Escape && close_inline(s) {
+        return true;
+    }
+    if ev.is_command('i') {
+        if s.desktop.chat_popped {
+            crate::desktop::pop_out_chat(s, tx);
+        } else if s.pr.is_some() {
+            s.inspector.toggle();
+        }
+        return true;
+    }
+    if ev.is_command('k') || ev.is_command('p') {
+        crate::desktop::show_quick(s, tx);
+        return true;
+    }
+    // ⌘↵ approves the open PR; pressed twice within 3 s so a stray chord can't approve.
+    if ev.key == rune::Key::Enter && ev.mods.cmd && !tx.text_focused() && s.page == Page::Pr && s.pr.is_some() {
+        let now = std::time::Instant::now();
+        match s.desktop.approve_armed {
+            Some(t) if now.duration_since(t) < std::time::Duration::from_secs(3) => {
+                s.desktop.approve_armed = None;
+                s.submit_review("approve");
+            }
+            _ => {
+                s.desktop.approve_armed = Some(now);
+                if let Some(p) = s.pr.as_mut() {
+                    p.notice = Some((true, "Press ⌘↵ again to approve".into()));
+                }
+            }
+        }
+        return true;
+    }
+    if ev.is_command('r') {
+        match s.page {
+            Page::Pr => s.refresh_pr(),
+            Page::Feed => s.load_feed(true),
+            Page::Home | Page::Settings => s.load_prs(true),
+        }
+        return true;
+    }
+    if ev.is_command('e') {
+        if let Some(mode) = s.pr.as_ref().map(|p| p.mode) {
+            s.set_mode(if mode == crate::state::ViewMode::Reading { crate::state::ViewMode::Original } else { crate::state::ViewMode::Reading });
+        }
+        return true;
+    }
+    if ev.is_command('1') || ev.is_command('2') {
+        if let Some(pr) = s.pr.as_mut() {
+            pr.tab = if ev.is_command('1') { crate::state::PrTab::Overview } else { crate::state::PrTab::Changes };
+        }
+        return true;
+    }
+    if tx.text_focused() {
+        return false;
+    }
+    // With lines selected: `c` comments, `a` asks the AI, inline under them.
+    if s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.tab == crate::state::PrTab::Changes && p.selection.is_some()) && ev.mods == Default::default() {
+        if let rune::Key::Text(t) = &ev.key {
+            match t.as_str() {
+                "c" => {
+                    let sel = s.pr.as_ref().and_then(|p| p.selection).unwrap();
+                    pr::open_composer(s, sel, String::new(), tx);
+                    return true;
+                }
+                "a" => {
+                    s.ask_inline();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(pr) = s.pr.as_mut().filter(|_| s.page == Page::Pr) {
+        if pr.tab == crate::state::PrTab::Changes {
+            return pr.diff.key(ev, tx);
+        }
+    }
+    false
+}
