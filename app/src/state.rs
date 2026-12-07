@@ -240,6 +240,8 @@ pub struct PrView {
     pub inline_ask: Option<InlineAsk>,
     pub reply: Option<(u64, TextEdit)>,
     pub review_body: TextEdit,
+    /// The approve box under the header (optional comment) is open.
+    pub approve_open: bool,
     pub conversation: TextEdit,
     pub chat: Chat,
     pub hidden_ai: Vec<String>,
@@ -558,6 +560,7 @@ impl State {
             inline_ask: None,
             reply: None,
             review_body: TextEdit::new(""),
+            approve_open: false,
             conversation: TextEdit::new(""),
             chat: Chat::new(),
             hidden_ai: Vec::new(),

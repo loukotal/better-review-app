@@ -42,7 +42,55 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
             ).key("pr-notice"),
         );
     }
+    if p.approve_open {
+        page = page.child(approve_box(s, k));
+    }
     page.child(body.key(if p.tab == PrTab::Overview { "pr-overview" } else { "pr-changes" }))
+}
+
+fn toggle_approve(s: &mut State) {
+    if let Some(p) = s.pr.as_mut() {
+        p.approve_open = !p.approve_open;
+        p.review_body.focused = p.approve_open;
+    }
+}
+
+fn approve_now(s: &mut State) {
+    s.submit_review("approve");
+    if let Some(p) = s.pr.as_mut() {
+        p.approve_open = false;
+    }
+}
+
+/// Approve with an optional comment, under the header.
+fn approve_box(s: &State, k: &'static Kit) -> El {
+    let c = &k.c;
+    let p = pr(s);
+    let area = TextArea::new(&p.review_body)
+        .width(None)
+        .placeholder("Leave a comment (optional, Markdown). ⌘↵ to approve")
+        .auto_grow(2, 10)
+        .on_edit(|s: &mut State| match s.pr.as_mut() {
+            Some(p) => &mut p.review_body,
+            None => &mut s.scratch_review,
+        })
+        .on_submit(|s: &mut State, _| approve_now(s))
+        .build(k)
+        .key("approve-area");
+    row().w_full().px(16.0).pb(8.0).key("approve-box").child(
+        card(k)
+            .w_full()
+            .on_key_preview(esc_closes)
+            .child(label("Approve this pull request", k.ty.small_medium, c.text_muted))
+            .child(area)
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(toggle_approve).build(k))
+                    .child(Button::new("Approve").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(approve_now).build(k)),
+            ),
+    )
 }
 
 fn header(s: &State, k: &'static Kit) -> El {
@@ -76,11 +124,23 @@ fn header(s: &State, k: &'static Kit) -> El {
         .child(Button::new("GitHub").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |_: &mut State| open_external(&url)).build(k))
         .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘R").on_press(|s: &mut State| s.refresh_pr()).build(k));
     let approved = p.detail.ready().and_then(|d| d.merge_capabilities.get()).and_then(|m| m.review_decision.clone()).or_else(|| status.and_then(|st| st.review_decision.clone()));
-    let approve = Button::new(if approved.as_deref() == Some("APPROVED") { "Approved ✓" } else { "Approve" })
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut State| s.submit_review("approve"))
-        .build(k);
+    let approve = if approved.as_deref() == Some("APPROVED") {
+        // Green once approved; still opens the box to approve again with a comment.
+        row()
+            .key("approved")
+            .px(10.0)
+            .h(26.0)
+            .items_center()
+            .radius(k.radius.sm)
+            .role("button")
+            .label("Approved")
+            .fill(c.success.bg)
+            .border(1.0, c.success.border)
+            .child(label("Approved ✓", k.ty.small_medium, c.success.fg))
+            .on_press(toggle_approve)
+    } else {
+        Button::new("Approve").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(toggle_approve).build(k)
+    };
     line1 = line1.child(approve);
 
     let mut line2 = row().w_full().gap(10.0).items_center();

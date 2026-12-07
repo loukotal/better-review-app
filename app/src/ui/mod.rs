@@ -503,7 +503,10 @@ pub fn open_settings(s: &mut State) {
 /// Esc in the diff: closes the comment box, then the Ask AI box, then clears the selection.
 pub fn close_inline(s: &mut State) -> bool {
     let Some(p) = s.pr.as_mut().filter(|_| s.page == Page::Pr) else { return false };
-    if p.composer.is_some() {
+    if p.approve_open {
+        p.approve_open = false;
+        p.review_body.focused = false;
+    } else if p.composer.is_some() {
         p.composer = None;
     } else if p.inline_ask.is_some() {
         p.inline_ask = None;
