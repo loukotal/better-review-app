@@ -1128,7 +1128,7 @@ impl State {
                 pr.pending_writes = pr.pending_writes.saturating_sub(1);
                 match r {
                     Ok(_) => {
-                        pr.notice = Some((true, "Synced to GitHub".into()));
+                        flash(pr, "Synced to GitHub");
                         done(pr);
                     }
                     Err(e) => pr.notice = Some((false, e)),
@@ -1236,10 +1236,13 @@ impl State {
         pr.merge_busy = true;
         self.bg_pr("prDetail.merge", move |api| api.mutate::<MergeAttempt>("prDetail.merge", input), |pr, r, _| {
             pr.merge_busy = false;
-            pr.notice = Some(match r {
-                Ok(a) => (a.status == "succeeded", if a.message.is_empty() { a.status } else { a.message }),
-                Err(e) => (false, e),
-            });
+            match r {
+                Ok(a) => {
+                    let msg = if a.message.is_empty() { a.status.clone() } else { a.message };
+                    if a.status == "succeeded" { flash(pr, &msg) } else { pr.notice = Some((false, msg)) }
+                }
+                Err(e) => pr.notice = Some((false, e)),
+            }
             true
         });
         let epoch = self.pr.as_ref().map(|p| p.epoch);
@@ -1504,6 +1507,23 @@ impl PrView {
 }
 
 pub static HANDLE: std::sync::OnceLock<AppHandle<State>> = std::sync::OnceLock::new();
+
+/// A quiet confirmation next to the PR's actions that clears itself after a few seconds
+/// (errors stay as a banner until dismissed).
+pub fn flash(pr: &mut PrView, msg: &str) {
+    let msg = msg.to_owned();
+    pr.notice = Some((true, msg.clone()));
+    let epoch = pr.epoch;
+    let _ = rune::task::spawn_after("flash", std::time::Duration::from_secs(3), move || {
+        if let Some(h) = HANDLE.get() {
+            h.update(move |s, _| {
+                if let Some(p) = s.pr.as_mut().filter(|p| p.epoch == epoch && p.notice.as_ref().is_some_and(|n| n.0 && n.1 == msg)) {
+                    p.notice = None;
+                }
+            });
+        }
+    });
+}
 
 fn order_files(files: Vec<FileDiff>) -> Vec<FileDiff> {
     // GitHub's order is alphabetical by path already; keep it.

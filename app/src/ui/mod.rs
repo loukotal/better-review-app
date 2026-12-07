@@ -568,7 +568,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {
                 s.desktop.approve_armed = Some(now);
                 if let Some(p) = s.pr.as_mut() {
-                    p.notice = Some((true, "Press ⌘↵ again to approve".into()));
+                    crate::state::flash(p, "Press ⌘↵ again to approve");
                 }
             }
         }

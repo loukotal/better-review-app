@@ -26,8 +26,8 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         PrTab::Changes => changes(s, k, layer),
     };
     let mut page = col().w_full().h_full().min_h(0.0).fill(c.bg_base).child(header(s, k).key("pr-header"));
-    if let Some((ok, msg)) = &p.notice {
-        let callout = if *ok { Callout::success() } else { Callout::danger() };
+    if let Some((false, msg)) = &p.notice {
+        let callout = Callout::danger();
         page = page.child(
             row().w_full().px(16.0).pb(8.0).child(
                 callout
@@ -68,6 +68,9 @@ fn header(s: &State, k: &'static Kit) -> El {
         line1 = line1.child(Badge::new(state_label).variant(variant).build(k).key("state"));
     }
     line1 = line1.child(label(title, k.ty.body_medium, c.text_strong).truncate().grow(1.0).key("title"));
+    if let Some((true, msg)) = &p.notice {
+        line1 = line1.child(label(format!("✓ {msg}"), k.ty.small, c.success.icon).key("pr-flash"));
+    }
     let url = p.url.clone();
     line1 = line1
         .child(Button::new("GitHub").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |_: &mut State| open_external(&url)).build(k))
