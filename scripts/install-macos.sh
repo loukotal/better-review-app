@@ -101,6 +101,9 @@ fi
   rm -rf node_modules/.pnpm/effect@*/node_modules/effect/src node_modules/.pnpm/@typescript+typescript-* packages/web
   # The native sandbox (Seatbelt) never loads Microsandbox, so leave its VM runtime out.
   if [[ $SANDBOX == native ]]; then rm -rf node_modules/.pnpm/@superradcompany+microsandbox-*; fi
+  # pnpm's links to what was just removed would dangle, and a bundle with dangling links fails
+  # `codesign --verify` (the install script and the in-app updater both check it).
+  find node_modules -type l ! -exec test -e {} \; -print -delete | sed 's/^/removed dangling link: /'
   printf '%s\n' "$SANDBOX" > .sandbox
 })
 echo "server: $(du -sh "$STAGE/server" | cut -f1)"
@@ -144,6 +147,7 @@ PLIST
 if [[ $MAC == 1 && "$SIGN_IDENTITY" == "-" ]]; then
   step "Signing (ad hoc)"
   codesign --force --deep --sign - "$BUNDLE"
+  codesign --verify --deep --strict "$BUNDLE"
 elif [[ $MAC == 1 ]]; then
   step "Signing with $SIGN_IDENTITY"
   # Notarization needs every Mach-O inside the bundle signed with the hardened runtime, inner
