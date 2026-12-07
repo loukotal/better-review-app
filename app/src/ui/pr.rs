@@ -530,6 +530,8 @@ fn annotation(s: &State, k: &'static Kit, a: &Annotation) -> El {
             Some(root) => thread(s, k, root),
             None => rune::el(),
         }
+    } else if let Some(pc) = a.id.strip_prefix("pending:").and_then(|x| x.parse::<u64>().ok()).and_then(|id| p.pending.iter().find(|pc| pc.id == id)) {
+        card(k).child(pending_block(k, pc))
     } else if let Some(ai) = p.ai_annotation(&a.id) {
         ai_card(k, ai, a.file)
     } else {
@@ -740,6 +742,36 @@ fn comment_block(k: &Kit, author: &str, when: &str, body: &str) -> El {
         .child(crate::ui::md_pr(crate::util::github_assets(body, "")).selectable(true).build(k))
 }
 
+/// A comment you posted that GitHub hasn't returned yet: dimmed while sending; on failure, the
+/// error with Retry, Edit and Discard.
+fn pending_block(k: &'static Kit, pc: &crate::state::PendingComment) -> El {
+    let c = &k.c;
+    let id = pc.id;
+    let status = match (&pc.error, pc.sent_at) {
+        (Some(_), _) => label("Not sent", k.ty.small, c.danger.icon),
+        (None, None) => row().gap(6.0).items_center().child(Spinner::new().size(10.0).build(k)).child(label("Sending…", k.ty.small, c.text_faint)),
+        (None, Some(_)) => label("just now", k.ty.small, c.text_faint),
+    };
+    let mut block = col()
+        .key(format!("pending-{id}"))
+        .w_full()
+        .gap(4.0)
+        .child(row().gap(8.0).items_center().child(label(pc.author.clone(), k.ty.ui_medium, c.text_strong)).child(status))
+        .child(crate::ui::md_pr(pc.body.clone()).selectable(true).build(k));
+    if let Some(e) = &pc.error {
+        block = block.child(label(e.clone(), k.ty.small, c.danger.icon).wrap()).child(
+            row()
+                .gap(6.0)
+                .child(Button::new("Retry").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(move |s: &mut State| s.send_pending(id)).build(k))
+                .child(Button::new("Edit").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut State| s.edit_pending(id)).build(k))
+                .child(Button::new("Discard").variant(ButtonVariant::GhostFaint).control_size(ControlSize::Small).on_press(move |s: &mut State| s.discard_pending(id)).build(k)),
+        );
+    } else if pc.sent_at.is_none() {
+        block = block.opacity(0.6);
+    }
+    block
+}
+
 fn thread(s: &State, k: &'static Kit, root: &PrComment) -> El {
     let c = &k.c;
     let p = pr(s);
@@ -751,6 +783,9 @@ fn thread(s: &State, k: &'static Kit, root: &PrComment) -> El {
     cardel = cardel.child(comment_block(k, &root.user.login, &root.created_at, &root.body));
     for r in p.replies(root.id) {
         cardel = cardel.child(rune_kit::Divider::horizontal().build(k)).child(comment_block(k, &r.user.login, &r.created_at, &r.body));
+    }
+    for pc in p.pending_for(|t| matches!(t, crate::state::PendingTarget::Reply(r) if *r == root.id)) {
+        cardel = cardel.child(rune_kit::Divider::horizontal().build(k)).child(pending_block(k, pc));
     }
     let id = root.id;
     let replying = p.reply.as_ref().is_some_and(|(r, _)| *r == id);
@@ -794,13 +829,13 @@ fn thread(s: &State, k: &'static Kit, root: &PrComment) -> El {
                 .build(k),
         );
         if let Some(tid) = thread_id {
-            let kind = if resolved { "unresolve-thread" } else { "resolve-thread" };
+                let root_id = root.id;
             actions = actions.child(
                 Button::new(if resolved { "Unresolve" } else { "Resolve" })
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |s: &mut State| {
-                        s.github_write(serde_json::json!({ "kind": kind, "target": { "source": "remote", "kind": "thread", "nodeId": tid } }), |_| {});
+                        s.set_resolved(root_id, tid.clone(), !resolved);
                     })
                     .build(k),
             );
@@ -1016,11 +1051,14 @@ fn overview(s: &State, k: &'static Kit) -> El {
     let mut conv = section(k, "Conversation");
     match &p.extras {
         Load::Ready(x) => {
-            if x.issue_comments.is_empty() {
+            if x.issue_comments.is_empty() && !p.pending.iter().any(|pc| matches!(pc.target, crate::state::PendingTarget::Issue)) {
                 conv = conv.child(label("No conversation yet.", k.ty.ui, c.text_faint));
             }
             for ic in &x.issue_comments {
                 conv = conv.child(card(k).child(comment_block(k, &ic.user.login, &ic.created_at, &crate::util::github_assets(&ic.body, s.api_base()))));
+            }
+            for pc in p.pending_for(|t| matches!(t, crate::state::PendingTarget::Issue)) {
+                conv = conv.child(card(k).child(pending_block(k, pc)));
             }
         }
         Load::Failed(e) => conv = conv.child(Callout::danger().title("Could not load comments").description(e.clone()).build(k)),

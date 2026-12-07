@@ -215,6 +215,30 @@ pub struct InlineAsk {
     pub error: Option<String>,
 }
 
+/// Where a comment that hasn't shown up from GitHub yet belongs.
+#[derive(Clone, Debug)]
+pub enum PendingTarget {
+    /// An inline comment on these lines of `path`.
+    Inline(LineRange, String),
+    /// A reply in the thread with this root comment id.
+    Reply(u64),
+    /// A conversation comment.
+    Issue,
+}
+
+/// A comment shown optimistically while it is sent, and until GitHub's copy arrives.
+#[derive(Clone, Debug)]
+pub struct PendingComment {
+    pub id: u64,
+    pub target: PendingTarget,
+    pub author: String,
+    pub body: String,
+    action: Value,
+    /// Set once GitHub accepted it; the entry goes when the refreshed comments include it.
+    pub sent_at: Option<std::time::Instant>,
+    pub error: Option<String>,
+}
+
 pub struct PrView {
     pub epoch: u64,
     pub url: String,
@@ -240,6 +264,8 @@ pub struct PrView {
     pub inline_ask: Option<InlineAsk>,
     pub reply: Option<(u64, TextEdit)>,
     pub review_body: TextEdit,
+    pub pending: Vec<PendingComment>,
+    pub next_pending: u64,
     /// The approve box under the header (optional comment) is open.
     pub approve_open: bool,
     pub conversation: TextEdit,
@@ -560,6 +586,8 @@ impl State {
             inline_ask: None,
             reply: None,
             review_body: TextEdit::new(""),
+            pending: Vec::new(),
+            next_pending: 1,
             approve_open: false,
             conversation: TextEdit::new(""),
             chat: Chat::new(),
@@ -602,6 +630,7 @@ impl State {
                 Ok(x) => Load::Ready(x),
                 Err(e) => Load::Failed(e),
             };
+            pr.drop_landed_pending();
             pr.sync_annotations();
             true
         });
@@ -1063,7 +1092,19 @@ impl State {
         );
     }
 
+    /// A GitHub write whose success flashes "Synced" and whose failure shows a banner.
     pub fn github_write(&mut self, action: Value, done: impl FnOnce(&mut PrView) + Send + 'static) {
+        self.github_write_with(action, |pr, r| match r {
+            Ok(()) => {
+                flash(pr, "Synced to GitHub");
+                done(pr);
+            }
+            Err(e) => pr.notice = Some((false, e)),
+        });
+    }
+
+    /// A GitHub write through the server's durable outbox; `done` gets the outcome.
+    pub fn github_write_with(&mut self, action: Value, done: impl FnOnce(&mut PrView, Result<(), String>) + Send + 'static) {
         let Some(actor) = self.actor.clone() else {
             // Not known yet (the server may still be resolving it): ask now, then write.
             self.bg(
@@ -1073,11 +1114,11 @@ impl State {
                     match r.ok().and_then(|i| i.actor) {
                         Some(a) => {
                             s.actor = Some(a);
-                            s.github_write(action, done);
+                            s.github_write_with(action, done);
                         }
                         None => {
                             if let Some(pr) = s.pr.as_mut() {
-                                pr.notice = Some((false, "Couldn't confirm your GitHub account yet, so nothing was sent. Check that `gh auth status` works in a terminal, then try again.".into()));
+                                done(pr, Err("Couldn't confirm your GitHub account yet, so nothing was sent. Check that `gh auth status` works in a terminal, then try again.".into()));
                             }
                         }
                     }
@@ -1129,13 +1170,7 @@ impl State {
             },
             move |pr, r, _| {
                 pr.pending_writes = pr.pending_writes.saturating_sub(1);
-                match r {
-                    Ok(_) => {
-                        flash(pr, "Synced to GitHub");
-                        done(pr);
-                    }
-                    Err(e) => pr.notice = Some((false, e)),
-                }
+                done(pr, r.map(|_| ()));
                 true
             },
         );
@@ -1175,21 +1210,21 @@ impl State {
             anchor["line"] = json!(c.range.start.line.max(c.range.end.line));
         }
         let action = json!({ "kind": "inline-comment", "expectedHeadSha": head, "anchor": anchor, "body": body });
-        self.github_write(action, |pr| {
-            pr.composer = None;
-            pr.sync_annotations();
-        });
+        let target = PendingTarget::Inline(c.range, c.path.clone());
+        pr.composer = None;
+        self.post_comment(target, body, action);
     }
 
     pub fn submit_reply(&mut self) {
         let Some(pr) = self.pr.as_mut() else { return };
         let Some((id, edit)) = pr.reply.as_ref() else { return };
-        let body = edit.text.trim().to_owned();
+        let (id, body) = (*id, edit.text.trim().to_owned());
         if body.is_empty() {
             return;
         }
         let action = json!({ "kind": "reply", "target": { "source": "remote", "kind": "review-comment", "id": id }, "body": body });
-        self.github_write(action, |pr| pr.reply = None);
+        pr.reply = None;
+        self.post_comment(PendingTarget::Reply(id), body, action);
     }
 
     pub fn submit_conversation(&mut self) {
@@ -1198,7 +1233,83 @@ impl State {
         if body.is_empty() {
             return;
         }
-        self.github_write(json!({ "kind": "issue-comment", "body": body }), |pr| pr.conversation = TextEdit::new(""));
+        pr.conversation = TextEdit::new("");
+        self.post_comment(PendingTarget::Issue, body.clone(), json!({ "kind": "issue-comment", "body": body }));
+    }
+
+    /// Shows the comment right away (marked as sending) and sends it.
+    fn post_comment(&mut self, target: PendingTarget, body: String, action: Value) {
+        let author = self.actor.as_ref().map(|a| a.login.clone()).or_else(|| self.user.clone()).unwrap_or_else(|| "You".into());
+        let Some(pr) = self.pr.as_mut() else { return };
+        let id = pr.next_pending;
+        pr.next_pending += 1;
+        pr.pending.push(PendingComment { id, target, author, body, action, sent_at: None, error: None });
+        pr.sync_annotations();
+        self.send_pending(id);
+    }
+
+    pub fn send_pending(&mut self, id: u64) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(pc) = pr.pending.iter_mut().find(|p| p.id == id) else { return };
+        pc.error = None;
+        pc.sent_at = None;
+        let action = pc.action.clone();
+        self.github_write_with(action, move |pr, r| {
+            let ok = r.is_ok();
+            if let Some(pc) = pr.pending.iter_mut().find(|p| p.id == id) {
+                match r {
+                    Ok(()) => pc.sent_at = Some(std::time::Instant::now()),
+                    Err(e) => pc.error = Some(e),
+                }
+            }
+            // Fetch GitHub's copy now, so the placeholder hands over to it.
+            if let (true, Some(h)) = (ok, HANDLE.get()) {
+                h.update(|s, _| s.refresh_extras());
+            }
+        });
+    }
+
+    /// Takes a failed comment back into its editor.
+    pub fn edit_pending(&mut self, id: u64) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(i) = pr.pending.iter().position(|p| p.id == id) else { return };
+        let pc = pr.pending.remove(i);
+        let mut edit = TextEdit::new(pc.body.clone());
+        edit.set_caret(pc.body.len());
+        edit.focused = true;
+        match pc.target {
+            PendingTarget::Inline(range, path) => pr.composer = Some(Composer { range, path, edit }),
+            PendingTarget::Reply(root) => pr.reply = Some((root, edit)),
+            PendingTarget::Issue => pr.conversation = edit,
+        }
+        pr.sync_annotations();
+    }
+
+    pub fn discard_pending(&mut self, id: u64) {
+        if let Some(pr) = self.pr.as_mut() {
+            pr.pending.retain(|p| p.id != id);
+            pr.sync_annotations();
+        }
+    }
+
+    /// Resolves or unresolves a thread, showing the new state at once (reverted on failure).
+    pub fn set_resolved(&mut self, root: u64, thread_id: String, resolved: bool) {
+        let set = move |pr: &mut PrView, v: bool| {
+            if let Load::Ready(x) = &mut pr.extras {
+                if let Some(c) = x.comments.iter_mut().find(|c| c.id == root) {
+                    c.is_resolved = Some(v);
+                }
+            }
+        };
+        let Some(pr) = self.pr.as_mut() else { return };
+        set(pr, resolved);
+        let kind = if resolved { "resolve-thread" } else { "unresolve-thread" };
+        self.github_write_with(json!({ "kind": kind, "target": { "source": "remote", "kind": "thread", "nodeId": thread_id } }), move |pr, r| {
+            if let Err(e) = r {
+                set(pr, !resolved);
+                pr.notice = Some((false, e));
+            }
+        });
     }
 
     /// Marks the PR ready for review (`draft: false`) or converts it back to a draft.
@@ -1477,6 +1588,23 @@ impl PrView {
         self.extras.ready().map(|x| x.comments.iter().filter(|c| c.in_reply_to_id.is_none()).collect()).unwrap_or_default()
     }
 
+    /// Drops sent comments once GitHub's copy is in the loaded comments (or after a minute,
+    /// in case GitHub changed the text).
+    pub fn drop_landed_pending(&mut self) {
+        let Some(x) = self.extras.ready() else { return };
+        let gone: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|pc| pc.sent_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(60) || landed(x, pc)))
+            .map(|pc| pc.id)
+            .collect();
+        self.pending.retain(|pc| !gone.contains(&pc.id));
+    }
+
+    pub fn pending_for(&self, f: impl Fn(&PendingTarget) -> bool) -> Vec<&PendingComment> {
+        self.pending.iter().filter(|p| f(&p.target)).collect()
+    }
+
     pub fn replies(&self, root: u64) -> Vec<&PrComment> {
         self.extras.ready().map(|x| x.comments.iter().filter(|c| c.in_reply_to_id == Some(root)).collect()).unwrap_or_default()
     }
@@ -1522,7 +1650,26 @@ impl PrView {
         if let Some(c) = &self.composer {
             out.push(Annotation::new(c.range.file, c.range.end, "composer"));
         }
+        for pc in &self.pending {
+            if let PendingTarget::Inline(range, path) = &pc.target {
+                if let Some(file) = self.diff.file_index(path) {
+                    out.push(Annotation::new(file, range.end, format!("pending:{}", pc.id)));
+                }
+            }
+        }
         self.diff.set_annotations(out);
+    }
+}
+
+/// Whether GitHub's copy of a pending comment is in the loaded comments.
+fn landed(x: &PrExtras, pc: &PendingComment) -> bool {
+    let norm = |s: &str| s.replace("\r\n", "\n").trim().to_owned();
+    let body = norm(&pc.body);
+    let by = |login: &str| pc.author == "You" || login.eq_ignore_ascii_case(&pc.author);
+    match &pc.target {
+        PendingTarget::Inline(_, path) => x.comments.iter().any(|c| c.in_reply_to_id.is_none() && &c.path == path && by(&c.user.login) && norm(&c.body) == body),
+        PendingTarget::Reply(root) => x.comments.iter().any(|c| c.in_reply_to_id == Some(*root) && by(&c.user.login) && norm(&c.body) == body),
+        PendingTarget::Issue => x.issue_comments.iter().any(|c| by(&c.user.login) && norm(&c.body) == body),
     }
 }
 
@@ -1644,5 +1791,33 @@ mod link_tests {
         assert_eq!(pr_from_link("  github.com/acme/widgets/pull/17369 "), want);
         assert_eq!(pr_from_link("betterreview://open?url=acme/widgets%2317369"), want);
         assert_eq!(pr_from_link("betterreview://open?url=nonsense"), None);
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::{PendingComment, PendingTarget, landed};
+    use crate::types::{GhUser, IssueComment, PrComment, PrExtras};
+    use rune_kit::diff::{LineRange, LineRef, Side};
+
+    #[test]
+    fn pending_comments_hand_over_to_githubs_copy() {
+        let pc = |target, body: &str| PendingComment { id: 1, target, author: "loukotal".into(), body: body.into(), action: serde_json::Value::Null, sent_at: None, error: None };
+        let user = GhUser { login: "LoukoTal".into(), ..Default::default() };
+        let x = PrExtras {
+            comments: vec![
+                PrComment { id: 10, path: "a.rs".into(), body: "Looks off\r\n".into(), user: user.clone(), ..Default::default() },
+                PrComment { id: 11, path: "a.rs".into(), in_reply_to_id: Some(10), body: "Fixed".into(), user: user.clone(), ..Default::default() },
+            ],
+            issue_comments: vec![IssueComment { id: 20, body: "LGTM".into(), user: user.clone(), ..Default::default() }],
+            ..Default::default()
+        };
+        let range = LineRange::line(0, LineRef::new(Side::New, 3));
+        assert!(landed(&x, &pc(PendingTarget::Inline(range, "a.rs".into()), "Looks off")));
+        assert!(!landed(&x, &pc(PendingTarget::Inline(range, "b.rs".into()), "Looks off")));
+        assert!(landed(&x, &pc(PendingTarget::Reply(10), " Fixed ")));
+        assert!(!landed(&x, &pc(PendingTarget::Reply(99), "Fixed")));
+        assert!(landed(&x, &pc(PendingTarget::Issue, "LGTM")));
+        assert!(!landed(&x, &pc(PendingTarget::Issue, "Ship it")));
     }
 }
