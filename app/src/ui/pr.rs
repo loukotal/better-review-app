@@ -103,7 +103,7 @@ fn header(s: &State, k: &'static Kit) -> El {
         if p.core.is_loading() { "Loading…".into() } else { p.url.clone() }
     });
     let state = meta.map(|m| m.state.to_uppercase()).or_else(|| status.map(|st| st.state.to_uppercase())).unwrap_or_default();
-    let draft = meta.map(|m| m.draft).or(status.map(|st| st.draft)).unwrap_or(false);
+    let draft = p.draft();
     let (state_label, variant) = match state.as_str() {
         "MERGED" => ("Merged", BadgeVariant::Accent),
         "CLOSED" => ("Closed", BadgeVariant::Danger),
@@ -123,7 +123,11 @@ fn header(s: &State, k: &'static Kit) -> El {
     line1 = line1
         .child(Button::new("GitHub").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |_: &mut State| open_external(&url)).build(k))
         .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘R").on_press(|s: &mut State| s.refresh_pr()).build(k));
-    let approved = p.detail.ready().and_then(|d| d.merge_capabilities.get()).and_then(|m| m.review_decision.clone()).or_else(|| status.and_then(|st| st.review_decision.clone()));
+    let approved = if p.optimistic_approved {
+        Some("APPROVED".to_owned())
+    } else {
+        p.detail.ready().and_then(|d| d.merge_capabilities.get()).and_then(|m| m.review_decision.clone()).or_else(|| status.and_then(|st| st.review_decision.clone()))
+    };
     let mine = meta.and_then(|m| m.viewer_did_author) == Some(true);
     let approve = if approved.as_deref() == Some("APPROVED") {
         // Green once approved; still opens the box to approve again with a comment.

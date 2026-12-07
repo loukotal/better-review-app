@@ -181,13 +181,15 @@ pub struct Chat {
     pub version: u64,
     pub actions_open: bool,
     pub pulling: bool,
+    /// A sent message shown until the transcript has it: (text, user messages at send time).
+    pub sending: Option<(String, usize)>,
     /// A short note under the transcript (pull result, copied feedback).
     pub notice: Option<String>,
 }
 
 impl Chat {
     fn new() -> Chat {
-        Chat { session_id: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0, actions_open: false, pulling: false, notice: None }
+        Chat { session_id: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0, actions_open: false, pulling: false, sending: None, notice: None }
     }
     pub fn running(&self) -> bool {
         self.render.as_ref().is_some_and(|r| r.running)
@@ -272,6 +274,9 @@ pub struct PrView {
     pub next_pending: u64,
     /// The approve box under the header (optional comment) is open.
     pub approve_open: bool,
+    /// Shown before GitHub confirms: an approval just sent, a draft state just changed.
+    pub optimistic_approved: bool,
+    pub optimistic_draft: Option<bool>,
     pub conversation: TextEdit,
     pub chat: Chat,
     pub hidden_ai: Vec<String>,
@@ -593,6 +598,8 @@ impl State {
             pending: Vec::new(),
             next_pending: 1,
             approve_open: false,
+            optimistic_approved: false,
+            optimistic_draft: None,
             conversation: TextEdit::new(""),
             chat: Chat::new(),
             hidden_ai: Vec::new(),
@@ -647,6 +654,7 @@ impl State {
                 Ok(x) => Load::Ready(x),
                 Err(e) => Load::Failed(e),
             };
+            pr.settle_optimistic();
             true
         });
     }
@@ -894,6 +902,10 @@ impl State {
                         let was_running = s.pr.as_ref().and_then(|pr| pr.chat.render.as_ref()).is_some_and(|r| r.running);
                         crate::desktop::chat_settled(s, was_running, &render);
                         let pr = s.pr.as_mut().unwrap();
+                        let users = render.messages.iter().filter(|m| m.user).count();
+                        if pr.chat.sending.as_ref().is_some_and(|(_, before)| users > *before) {
+                            pr.chat.sending = None;
+                        }
                         pr.chat.render = Some(render);
                         pr.chat.version += 1;
                         pr.sync_annotations();
@@ -960,11 +972,21 @@ impl State {
         pr.chat.error = None;
         pr.chat.notice = None;
         pr.chat.input = TextEdit::new("");
+        let users = pr.chat.render.as_ref().map_or(0, |r| r.messages.iter().filter(|m| m.user).count());
+        pr.chat.sending = Some((body.clone(), users));
+        pr.chat.version += 1;
         let id = uuid();
         self.bg_pr("review.send", move |api| api.review_send(&session, &body, &id, model), |pr, r, _| {
             if let Err(e) = r {
+                // Put the text back so nothing is lost.
+                if let Some((text, _)) = pr.chat.sending.take() {
+                    if pr.chat.input.text.trim().is_empty() {
+                        pr.chat.input = TextEdit::new(&text);
+                    }
+                }
                 pr.chat.error = Some(e);
             }
+            pr.chat.version += 1;
             true
         });
     }
@@ -1150,17 +1172,6 @@ impl State {
         );
     }
 
-    /// A GitHub write whose success flashes "Synced" and whose failure shows a banner.
-    pub fn github_write(&mut self, action: Value, done: impl FnOnce(&mut PrView) + Send + 'static) {
-        self.github_write_with(action, |pr, r| match r {
-            Ok(()) => {
-                flash(pr, "Synced to GitHub");
-                done(pr);
-            }
-            Err(e) => pr.notice = Some((false, e)),
-        });
-    }
-
     /// A GitHub write through the server's durable outbox; `done` gets the outcome.
     pub fn github_write_with(&mut self, action: Value, done: impl FnOnce(&mut PrView, Result<(), String>) + Send + 'static) {
         let Some(actor) = self.actor.clone() else {
@@ -1206,8 +1217,9 @@ impl State {
                         let msg = r.error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| "GitHub rejected the change".into());
                         return Err(msg);
                     }
-                    for _ in 0..40 {
-                        std::thread::sleep(std::time::Duration::from_millis(750));
+                    for i in 0..45u64 {
+                        // Most writes land within a second: check early, then back off.
+                        std::thread::sleep(std::time::Duration::from_millis((150 + i * 150).min(750)));
                         let snap = api.query::<Value>("githubOutbox.snapshot", scope.clone());
                         let Ok(snap) = snap else { break };
                         let ops = snap.get("operations").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1370,10 +1382,34 @@ impl State {
         });
     }
 
+    /// Updates one PR in the sidebar list in place (before GitHub confirms the change).
+    fn patch_listed(&mut self, url: &str, f: impl FnOnce(&mut SearchedPr)) {
+        if let Load::Ready(list) = &mut self.prs {
+            if let Some(item) = list.iter_mut().find(|l| l.url == url) {
+                f(item);
+                self.prs_version += 1;
+            }
+        }
+    }
+
     /// Marks the PR ready for review (`draft: false`) or converts it back to a draft.
     pub fn set_draft(&mut self, draft: bool) {
         let Some(id) = self.pr.as_ref().and_then(|p| p.detail.ready()).and_then(|d| d.metadata.get()).map(|m| m.id.clone()) else { return };
-        self.github_write(json!({ "kind": "set-draft", "pullRequestId": id, "draft": draft }), |_| {});
+        let url = self.pr.as_ref().map(|p| p.url.clone()).unwrap_or_default();
+        if let Some(p) = self.pr.as_mut() {
+            p.optimistic_draft = Some(draft);
+        }
+        self.patch_listed(&url, move |l| l.is_draft = draft);
+        self.github_write_with(json!({ "kind": "set-draft", "pullRequestId": id, "draft": draft }), move |pr, r| match r {
+            Ok(()) => flash(pr, if draft { "Converted to draft" } else { "Ready for review" }),
+            Err(e) => {
+                pr.optimistic_draft = None;
+                pr.notice = Some((false, e));
+                if let Some(h) = HANDLE.get() {
+                    h.update(|s, _| s.load_prs(true));
+                }
+            }
+        });
         let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
         let h = self.handle.clone();
         let _ = rune::task::spawn_after("after-draft", std::time::Duration::from_secs(4), move || {
@@ -1395,8 +1431,25 @@ impl State {
             pr.notice = Some((false, "Write a review summary first.".into()));
             return;
         }
-        self.github_write(json!({ "kind": kind, "expectedHeadSha": head, "body": body }), |pr| {
-            pr.review_body = TextEdit::new("");
+        let approving = kind == "approve";
+        if approving {
+            pr.optimistic_approved = true;
+            let url = pr.url.clone();
+            self.patch_listed(&url, |l| l.my_review_state = Some("APPROVED".into()));
+        }
+        self.github_write_with(json!({ "kind": kind, "expectedHeadSha": head, "body": body }), move |pr, r| match r {
+            Ok(()) => {
+                flash(pr, if approving { "Approved" } else { "Review sent" });
+                pr.review_body = TextEdit::new("");
+            }
+            Err(e) => {
+                pr.optimistic_approved = false;
+                pr.approve_open = approving && !pr.review_body.text.trim().is_empty();
+                pr.notice = Some((false, e));
+                if let Some(h) = HANDLE.get() {
+                    h.update(|s, _| s.load_prs(true));
+                }
+            }
         });
         // Approval state lives in PR detail.
         let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
@@ -1636,6 +1689,23 @@ impl PrView {
             }
         }
         self.sync_annotations();
+    }
+
+    /// Drops optimistic state once GitHub's data agrees with it.
+    pub fn settle_optimistic(&mut self) {
+        let meta = self.detail.ready().and_then(|d| d.metadata.get());
+        if self.optimistic_draft.is_some() && meta.map(|m| m.draft) == self.optimistic_draft {
+            self.optimistic_draft = None;
+        }
+        if self.optimistic_approved && self.detail.ready().and_then(|d| d.merge_capabilities.get()).and_then(|m| m.review_decision.as_deref()) == Some("APPROVED") {
+            self.optimistic_approved = false;
+        }
+    }
+
+    pub fn draft(&self) -> bool {
+        let meta = self.detail.ready().and_then(|d| d.metadata.get());
+        let status = self.extras.ready().map(|x| &x.status);
+        self.optimistic_draft.or(meta.map(|m| m.draft)).or(status.map(|st| st.draft)).unwrap_or(false)
     }
 
     pub fn ai_annotations(&self) -> Vec<&AiAnnotation> {

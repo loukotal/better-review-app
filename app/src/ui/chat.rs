@@ -103,7 +103,7 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
     let picker = if s.model_picker { model_picker(s, k, layer) } else { rune::el() };
 
     let running = chat.running();
-    let has_messages = chat.render.as_ref().is_some_and(|r| !r.messages.is_empty());
+    let has_messages = chat.sending.is_some() || chat.render.as_ref().is_some_and(|r| !r.messages.is_empty());
     let ready = chat.session_id.is_some();
     let quick = |name: &str, prompt: &'static str| {
         let mut b = Button::new(name.to_owned()).variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
@@ -140,7 +140,7 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         }
         None => {}
         Some(r) => {
-            if r.messages.is_empty() {
+            if r.messages.is_empty() && chat.sending.is_none() {
                 transcript = transcript.child(
                     col()
                         .gap(6.0)
@@ -150,6 +150,10 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
             }
             for m in &r.messages {
                 transcript = transcript.child(message(k, m));
+            }
+            if let Some((text, _)) = &chat.sending {
+                let m = crate::state::ChatMessage { id: "sending".into(), submission_id: None, user: true, parts: vec![ChatPart::Markdown(text.clone())] };
+                transcript = transcript.child(message(k, &m).opacity(0.6));
             }
             let findings = p.ai_annotations();
             if !findings.is_empty() {
@@ -202,7 +206,7 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
             if let Some(n) = &chat.notice {
                 transcript = transcript.child(label(n.clone(), k.ty.small, c.text_muted).wrap());
             }
-            if r.running {
+            if r.running || chat.sending.is_some() {
                 transcript = transcript.child(row().gap(8.0).items_center().child(Spinner::new().size(14.0).build(k)).child(label(if r.compacting { "Compacting…" } else { "Thinking…" }, k.ty.small, c.text_muted)));
             }
             if let Some(f) = &r.failure {
