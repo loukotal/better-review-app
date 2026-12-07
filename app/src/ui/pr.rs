@@ -124,6 +124,7 @@ fn header(s: &State, k: &'static Kit) -> El {
         .child(Button::new("GitHub").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |_: &mut State| open_external(&url)).build(k))
         .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘R").on_press(|s: &mut State| s.refresh_pr()).build(k));
     let approved = p.detail.ready().and_then(|d| d.merge_capabilities.get()).and_then(|m| m.review_decision.clone()).or_else(|| status.and_then(|st| st.review_decision.clone()));
+    let mine = meta.and_then(|m| m.viewer_did_author) == Some(true);
     let approve = if approved.as_deref() == Some("APPROVED") {
         // Green once approved; still opens the box to approve again with a comment.
         row()
@@ -137,11 +138,22 @@ fn header(s: &State, k: &'static Kit) -> El {
             .fill(c.success.bg)
             .border(1.0, c.success.border)
             .child(label("Approved ✓", k.ty.small_medium, c.success.fg))
-            .on_press(toggle_approve)
+            .on_press(move |s: &mut State| {
+                if !mine {
+                    toggle_approve(s)
+                }
+            })
     } else {
         Button::new("Approve").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(toggle_approve).build(k)
     };
-    line1 = line1.child(approve);
+    let can_stage = p.detail.ready().and_then(|d| d.stage_capabilities.get()).is_some_and(|c| c.can_set_draft);
+    if draft && state == "OPEN" && can_stage {
+        line1 = line1.child(Button::new("Ready for review").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(|s: &mut State| s.set_draft(false)).build(k).key("ready"));
+    }
+    // GitHub doesn't let authors approve their own pull requests; they still see "Approved".
+    if !mine || approved.as_deref() == Some("APPROVED") {
+        line1 = line1.child(approve);
+    }
 
     let mut line2 = row().w_full().gap(10.0).items_center();
     if let Some(m) = meta {

@@ -561,7 +561,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // ⌘↵ approves the open PR; pressed twice within 3 s so a stray chord can't approve.
-    if ev.key == rune::Key::Enter && ev.mods.cmd && !tx.text_focused() && s.page == Page::Pr && s.pr.is_some() {
+    let own_pr = s.pr.as_ref().and_then(|p| p.detail.ready()).and_then(|d| d.metadata.get()).and_then(|m| m.viewer_did_author) == Some(true);
+    if ev.key == rune::Key::Enter && ev.mods.cmd && !tx.text_focused() && s.page == Page::Pr && s.pr.is_some() && !own_pr {
         let now = std::time::Instant::now();
         match s.desktop.approve_armed {
             Some(t) if now.duration_since(t) < std::time::Duration::from_secs(3) => {

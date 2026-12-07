@@ -1201,6 +1201,23 @@ impl State {
         self.github_write(json!({ "kind": "issue-comment", "body": body }), |pr| pr.conversation = TextEdit::new(""));
     }
 
+    /// Marks the PR ready for review (`draft: false`) or converts it back to a draft.
+    pub fn set_draft(&mut self, draft: bool) {
+        let Some(id) = self.pr.as_ref().and_then(|p| p.detail.ready()).and_then(|d| d.metadata.get()).map(|m| m.id.clone()) else { return };
+        self.github_write(json!({ "kind": "set-draft", "pullRequestId": id, "draft": draft }), |_| {});
+        let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
+        let h = self.handle.clone();
+        let _ = rune::task::spawn_after("after-draft", std::time::Duration::from_secs(4), move || {
+            h.update_if(move |s, _| {
+                if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+                    s.refresh_detail();
+                    s.load_prs(true);
+                }
+                false
+            });
+        });
+    }
+
     pub fn submit_review(&mut self, kind: &str) {
         let Some(pr) = self.pr.as_mut() else { return };
         let Some(head) = pr.head_sha() else { return };

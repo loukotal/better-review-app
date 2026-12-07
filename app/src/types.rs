@@ -272,6 +272,14 @@ pub struct PrDetail {
     pub checks: Section<Vec<DetailCheck>>,
     pub reviews: Section<Vec<DetailReview>>,
     pub merge_capabilities: Section<MergeCapabilities>,
+    pub stage_capabilities: Section<StageCapabilities>,
+}
+
+/// Whether the viewer may change the PR's draft status (author, or write access).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageCapabilities {
+    pub can_set_draft: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
