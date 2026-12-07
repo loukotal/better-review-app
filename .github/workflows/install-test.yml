@@ -1,0 +1,26 @@
+# Installs the latest release with scripts/install.sh on a clean macOS runner, the way users do.
+name: Install test
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+jobs:
+  install:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the latest release
+        run: bash -x scripts/install.sh
+        env:
+          BR_NO_OPEN: "1"
+      - name: Check the installed app
+        run: |
+          app="/Applications/Better Review.app"
+          codesign --verify --deep --strict "$app"
+          file "$app/Contents/MacOS/better-review"
+          defaults read "$app/Contents/Info.plist" CFBundleShortVersionString
