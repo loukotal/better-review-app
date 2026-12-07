@@ -413,10 +413,7 @@ impl State {
             s.user = r.ok().map(|u| u.login);
             true
         });
-        self.bg("identity", |api| api.query::<Identity>("githubOutbox.identity", Value::Null), |s, r, _| {
-            s.actor = r.ok().and_then(|i| i.actor);
-            true
-        });
+        self.load_identity(0);
         // Same resolution as the web app: the server's current selection (saved, or its default).
         self.bg("models.current", |api| api.query::<ModelInfo>("models.current", Value::Null), |s, r, _| {
             match r {
@@ -1041,11 +1038,49 @@ impl State {
 
     // --- GitHub writes (durable outbox) ---------------------------------------------------
 
+    /// The GitHub account writes go out as. The server resolves it in the background shortly
+    /// after it starts (via `gh`), so keep asking until it knows: every few seconds at first,
+    /// then every 30 s.
+    fn load_identity(&self, attempt: u32) {
+        self.bg(
+            "identity",
+            move |api| {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(if attempt < 20 { 3 } else { 30 }));
+                }
+                api.query::<Identity>("githubOutbox.identity", Value::Null)
+            },
+            move |s, r, _| {
+                s.actor = r.ok().and_then(|i| i.actor);
+                if s.actor.is_none() {
+                    s.load_identity(attempt + 1);
+                }
+                true
+            },
+        );
+    }
+
     pub fn github_write(&mut self, action: Value, done: impl FnOnce(&mut PrView) + Send + 'static) {
         let Some(actor) = self.actor.clone() else {
-            if let Some(pr) = self.pr.as_mut() {
-                pr.notice = Some((false, "GitHub identity is unknown; cannot write to GitHub yet.".into()));
-            }
+            // Not known yet (the server may still be resolving it): ask now, then write.
+            self.bg(
+                "identity-now",
+                |api| api.query::<Identity>("githubOutbox.identity", Value::Null),
+                move |s, r, _| {
+                    match r.ok().and_then(|i| i.actor) {
+                        Some(a) => {
+                            s.actor = Some(a);
+                            s.github_write(action, done);
+                        }
+                        None => {
+                            if let Some(pr) = s.pr.as_mut() {
+                                pr.notice = Some((false, "Couldn't confirm your GitHub account yet, so nothing was sent. Check that `gh auth status` works in a terminal, then try again.".into()));
+                            }
+                        }
+                    }
+                    true
+                },
+            );
             return;
         };
         let Some(pr) = self.pr.as_mut() else { return };
