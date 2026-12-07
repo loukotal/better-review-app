@@ -179,11 +179,15 @@ pub struct Chat {
     pub starting: bool,
     /// Bumped on every transcript update; keys the memoized chat pane.
     pub version: u64,
+    pub actions_open: bool,
+    pub pulling: bool,
+    /// A short note under the transcript (pull result, copied feedback).
+    pub notice: Option<String>,
 }
 
 impl Chat {
     fn new() -> Chat {
-        Chat { session_id: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0 }
+        Chat { session_id: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0, actions_open: false, pulling: false, notice: None }
     }
     pub fn running(&self) -> bool {
         self.render.as_ref().is_some_and(|r| r.running)
@@ -954,6 +958,7 @@ impl State {
             return;
         };
         pr.chat.error = None;
+        pr.chat.notice = None;
         pr.chat.input = TextEdit::new("");
         let id = uuid();
         self.bg_pr("review.send", move |api| api.review_send(&session, &body, &id, model), |pr, r, _| {
@@ -967,6 +972,59 @@ impl State {
     pub fn start_review(&mut self, prompt: &str) {
         let prompt = crate::prompts::with_ste(prompt, self.ste100);
         self.send_chat(prompt);
+    }
+
+    /// Fetches the PR's new commits into this review session; the server then continues the
+    /// review in the same conversation (rechecking earlier findings).
+    pub fn pull_latest(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(session) = pr.chat.session_id.clone() else { return };
+        if pr.chat.pulling || pr.scope.is_some() {
+            return;
+        }
+        pr.chat.pulling = true;
+        pr.chat.notice = None;
+        pr.chat.error = None;
+        let url = pr.url.clone();
+        self.bg_pr(
+            "prReview.pullLatest",
+            move |api| api.mutate::<Value>("prReview.pullLatest", json!({ "prUrl": url, "sessionId": session })),
+            |pr, r, _| {
+                pr.chat.pulling = false;
+                match r {
+                    Ok(v) => {
+                        let sha: String = v["headSha"].as_str().unwrap_or("").chars().take(7).collect();
+                        if v["changed"].as_bool() == Some(true) {
+                            pr.chat.notice = Some(format!("Updated to {sha}. Continuing the review in this conversation."));
+                            // The diff on screen is still the old revision.
+                            pr.after(0, |s| s.refresh_pr());
+                        } else {
+                            pr.chat.notice = Some(format!("Up to date at {sha}. Run a review again to recheck this revision."));
+                        }
+                    }
+                    Err(e) => pr.chat.error = Some(e),
+                }
+                true
+            },
+        );
+    }
+
+    /// The assistant's replies as plain text, with the findings still shown in the diff.
+    pub fn feedback_text(&self) -> String {
+        let Some(pr) = self.pr.as_ref() else { return String::new() };
+        let Some(r) = pr.chat.render.as_ref() else { return String::new() };
+        let mut parts: Vec<String> = Vec::new();
+        for m in r.messages.iter().filter(|m| !m.user) {
+            let text: Vec<&str> = m.parts.iter().filter_map(|p| match p { ChatPart::Markdown(t) => Some(t.trim()), _ => None }).filter(|t| !t.is_empty()).collect();
+            if !text.is_empty() {
+                parts.push(text.join("\n\n"));
+            }
+        }
+        let findings: Vec<String> = pr.ai_annotations().iter().map(|a| format!("[{}] {}:{} - {}", a.severity.label().to_uppercase(), a.file, a.line, a.message.trim())).collect();
+        if !findings.is_empty() {
+            parts.push(format!("Findings:\n{}", findings.join("\n")));
+        }
+        parts.join("\n\n---\n\n")
     }
 
     pub fn abort_chat(&mut self) {

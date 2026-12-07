@@ -65,6 +65,10 @@ Output format:
 
 Use concrete file and line references. Use the app's annotation tokens for actionable findings when appropriate."###;
 
+pub const SUMMARIZE_PROMPT: &str = "Summarize the changes in this PR.";
+
+pub const SECURITY_PROMPT: &str = "Are there any security concerns in these changes?";
+
 pub const STE100_REVIEW_INSTRUCTION: &str = r###"Language requirement: Use ASD-STE100 Simplified Technical English for all prose in this review, including summaries and annotation messages. Keep code, identifiers, file paths, and source quotations unchanged."###;
 
 pub fn with_ste(prompt: &str, ste: bool) -> String {

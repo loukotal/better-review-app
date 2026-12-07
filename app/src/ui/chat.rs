@@ -3,7 +3,7 @@
 
 use rune_kit::ScrollBar as _;
 use rune::{El, ScrollSpec, col, row};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, Select, SelectOption, Spinner, State as KitState, Switch, TextArea};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit, Menu, MenuItem, Select, SelectOption, Spinner, State as KitState, Switch, TextArea};
 
 use super::{label, spacer};
 use crate::prompts;
@@ -15,6 +15,7 @@ pub fn version(s: &State) -> u64 {
     let Some(p) = s.pr.as_ref() else { return 0 };
     let c = &p.chat;
     (s.images_version, p.diff.files().len()).hash(&mut h);
+    (c.actions_open, c.pulling, &c.notice, p.scope.is_some()).hash(&mut h);
     (p.epoch, c.version, &c.session_id, &c.status, &c.error, &c.checkout, c.starting, c.render.is_some(), p.hidden_ai.len(), s.desktop.chat_popped, &s.settings.code_theme, s.settings.theme().id).hash(&mut h);
     (s.model.as_ref().map(|m| (&m.provider_id, &m.model_id, &m.variant)), &s.thinking, s.ste100, s.model_picker, s.model_busy, &s.model_error, s.model_seq, s.models.len()).hash(&mut h);
     for m in &s.models {
@@ -81,7 +82,11 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
     if s.model_busy {
         header = header.child(Spinner::new().size(12.0).build(k));
     }
-    header = header.child(spacer()).child(
+    header = header.child(spacer());
+    if chat.session_id.is_some() {
+        header = header.child(actions_menu(s, k, layer));
+    }
+    header = header.child(
         Button::new("New chat").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| s.new_session()).build(k),
     );
     if !s.desktop.chat_popped {
@@ -194,6 +199,9 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
                         .build(k),
                 );
             }
+            if let Some(n) = &chat.notice {
+                transcript = transcript.child(label(n.clone(), k.ty.small, c.text_muted).wrap());
+            }
             if r.running {
                 transcript = transcript.child(row().gap(8.0).items_center().child(Spinner::new().size(14.0).build(k)).child(label(if r.compacting { "Compacting…" } else { "Thinking…" }, k.ty.small, c.text_muted)));
             }
@@ -263,6 +271,83 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .child(col().w_full().gap(8.0).px(12.0).pt(10.0).pb(8.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(header).child(picker.key("model-picker")).child(if has_messages { rune::el() } else { actions }))
         .child(scroll)
         .child(col().w_full().gap(6.0).padding(12.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak).child(area).child(footer))
+}
+
+/// The web's "Actions" popover: review prompts, pull latest, compact, copy feedback.
+fn actions_menu(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
+    let Some(p) = s.pr.as_ref() else { return rune::el() };
+    let chat = &p.chat;
+    let busy = chat.running() || chat.pulling || chat.starting;
+    let prompt = |key: &str, name: &str, desc: &str, prompt: &'static str| {
+        MenuItem::new(name.to_owned()).key(key.to_owned()).description(desc.to_owned()).disabled(busy).on_select(move |s: &mut State| {
+            close_actions(s);
+            s.start_review(prompt);
+        })
+    };
+    let mut menu = Menu::new("chat-actions")
+        .label("Review actions")
+        .trigger(
+            Button::new(if chat.pulling { "Pulling…" } else { "Actions" })
+                .variant(if chat.actions_open { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+                .control_size(ControlSize::Small)
+                .trailing(rune::icon(k.glyph.chevron_down, 12.0))
+                .on_press(|s: &mut State| {
+                    if let Some(p) = s.pr.as_mut() {
+                        p.chat.actions_open = !p.chat.actions_open;
+                    }
+                })
+                .build(k),
+        )
+        .open(chat.actions_open)
+        .on_close(close_actions)
+        .min_width(300.0)
+        .item(prompt("act-review", "Run review", "Review again in this conversation.", prompts::STRUCTURED_REVIEW_PROMPT))
+        .item(prompt("act-order", "Order files", "Suggest a reading order without running a code review.", prompts::ORDER_FILES_PROMPT))
+        .item(prompt("act-summary", "Summarize changes", "Explain what changed in this PR.", prompts::SUMMARIZE_PROMPT))
+        .item(prompt("act-security", "Run security review", "Check these changes for security concerns.", prompts::SECURITY_PROMPT))
+        .item(prompt("act-adversarial", "Adversarial review", "Three hostile reviewers look for what could break.", prompts::ADVERSARIAL_REVIEW_PROMPT));
+    if p.scope.is_none() {
+        menu = menu.item(
+            MenuItem::new("Pull latest & continue")
+                .key("act-pull")
+                .description("Fetch new commits and recheck findings. Keeps your history and notes.")
+                .disabled(busy)
+                .on_select(|s: &mut State| {
+                    close_actions(s);
+                    s.pull_latest();
+                }),
+        );
+    }
+    menu = menu.separator().item(
+        MenuItem::new("Compact context")
+            .key("act-compact")
+            .description("Summarize older model context. The full transcript stays visible.")
+            .disabled(busy)
+            .on_select(|s: &mut State| {
+                close_actions(s);
+                s.compact_chat();
+            }),
+    );
+    if chat.render.as_ref().is_some_and(|r| r.messages.iter().any(|m| !m.user)) {
+        menu = menu.item(MenuItem::new("Copy feedback").key("act-copy").description("Copy the review feedback to your clipboard.").on_select_tx(|s: &mut State, tx: &mut rune::Tx| {
+            close_actions(s);
+            let text = s.feedback_text();
+            if text.is_empty() {
+                return;
+            }
+            tx.copy(text);
+            if let Some(p) = s.pr.as_mut() {
+                p.chat.notice = Some("Copied the review feedback.".into());
+            }
+        }));
+    }
+    menu.build(k, layer)
+}
+
+fn close_actions(s: &mut State) {
+    if let Some(p) = s.pr.as_mut() {
+        p.chat.actions_open = false;
+    }
 }
 
 fn effort_label(level: &str) -> &str {
