@@ -158,7 +158,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = if chat_open {
         // Overlays (open selects) must land in `layer` every frame, so only memoize when closed.
         let chat_version = chat::version(s) ^ (k as *const Kit as u64);
-        let chat = if s.open_select.is_none() { rune::memo("chat-memo", chat_version, || chat::view(s, k, &mut layer)) } else { chat::view(s, k, &mut layer) };
+        // Open overlays (selects, menus) live in `layer`, which a memo hit wouldn't refill.
+        let overlay_open = s.open_select.is_some() || s.model_picker || s.pr.as_ref().is_some_and(|p| p.chat.actions_open);
+        let chat = if !overlay_open { rune::memo("chat-memo", chat_version, || chat::view(s, k, &mut layer)) } else { chat::view(s, k, &mut layer) };
         let chat = col().h_full().min_h(0.0).w_full().fill(k.c.bg_base).child(chat.grow(1.0).min_h(0.0)).key("chat-pane");
         rune_kit::SplitPane::horizontal(s.chat_ratio, chat, main.key("main"))
             .key("agent-split")
