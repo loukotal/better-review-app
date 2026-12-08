@@ -242,6 +242,8 @@ pub struct PendingComment {
     pub author: String,
     pub body: String,
     action: Value,
+    /// The outbox operation of the latest send; GitHub's copy carries it in a hidden marker.
+    pub op: String,
     /// Set once GitHub accepted it; the entry goes when the refreshed comments include it.
     pub sent_at: Option<std::time::Instant>,
     pub error: Option<String>,
@@ -1324,6 +1326,12 @@ impl State {
 
     /// A GitHub write through the server's durable outbox; `done` gets the outcome.
     pub fn github_write_with(&mut self, action: Value, done: impl FnOnce(&mut PrView, Result<(), String>) + Send + 'static) {
+        self.github_write_op(uuid(), action, done);
+    }
+
+    /// Like `github_write_with`, with the caller's operation id (the server tags comments it
+    /// posts with `<!-- better-review:op:{id} -->`).
+    pub fn github_write_op(&mut self, op: String, action: Value, done: impl FnOnce(&mut PrView, Result<(), String>) + Send + 'static) {
         let Some(actor) = self.actor.clone() else {
             // Not known yet (the server may still be resolving it): ask now, then write.
             self.bg(
@@ -1333,7 +1341,7 @@ impl State {
                     match r.ok().and_then(|i| i.actor) {
                         Some(a) => {
                             s.actor = Some(a);
-                            s.github_write_with(action, done);
+                            s.github_write_op(op, action, done);
                         }
                         None => {
                             if let Some(pr) = s.pr.as_mut() {
@@ -1350,7 +1358,7 @@ impl State {
         let Some(scope) = pr.scope_json() else { return };
         pr.pending_writes += 1;
         let command = json!({
-            "operationId": uuid(),
+            "operationId": op,
             "scope": scope,
             "expectedActor": actor,
             "action": action,
@@ -1463,7 +1471,7 @@ impl State {
         let Some(pr) = self.pr.as_mut() else { return };
         let id = pr.next_pending;
         pr.next_pending += 1;
-        pr.pending.push(PendingComment { id, target, author, body, action, sent_at: None, error: None });
+        pr.pending.push(PendingComment { id, target, author, body, action, op: String::new(), sent_at: None, error: None });
         pr.sync_annotations();
         self.send_pending(id);
     }
@@ -1473,8 +1481,9 @@ impl State {
         let Some(pc) = pr.pending.iter_mut().find(|p| p.id == id) else { return };
         pc.error = None;
         pc.sent_at = None;
-        let action = pc.action.clone();
-        self.github_write_with(action, move |pr, r| {
+        pc.op = uuid();
+        let (op, action) = (pc.op.clone(), pc.action.clone());
+        self.github_write_op(op, action, move |pr, r| {
             let ok = r.is_ok();
             if let Some(pc) = pr.pending.iter_mut().find(|p| p.id == id) {
                 match r {
@@ -1989,13 +1998,25 @@ impl PrView {
 
 /// Whether GitHub's copy of a pending comment is in the loaded comments.
 fn landed(x: &PrExtras, pc: &PendingComment) -> bool {
-    let norm = |s: &str| s.replace("\r\n", "\n").trim().to_owned();
+    let tag = format!("better-review:op:{}", pc.op);
+    if !pc.op.is_empty() && (x.comments.iter().any(|c| c.body.contains(&tag)) || x.issue_comments.iter().any(|c| c.body.contains(&tag))) {
+        return true;
+    }
+    let norm = |s: &str| strip_op_marker(&s.replace("\r\n", "\n")).trim().to_owned();
     let body = norm(&pc.body);
     let by = |login: &str| pc.author == "You" || login.eq_ignore_ascii_case(&pc.author);
     match &pc.target {
         PendingTarget::Inline(_, path) => x.comments.iter().any(|c| c.in_reply_to_id.is_none() && &c.path == path && by(&c.user.login) && norm(&c.body) == body),
         PendingTarget::Reply(root) => x.comments.iter().any(|c| c.in_reply_to_id == Some(*root) && by(&c.user.login) && norm(&c.body) == body),
         PendingTarget::Issue => x.issue_comments.iter().any(|c| by(&c.user.login) && norm(&c.body) == body),
+    }
+}
+
+/// Drops the server's trailing `<!-- better-review:op:… -->` tag from a comment body.
+pub fn strip_op_marker(body: &str) -> &str {
+    match body.rfind("<!-- better-review:op:") {
+        Some(i) if body[i..].trim_end().ends_with("-->") => body[..i].trim_end(),
+        _ => body,
     }
 }
 
@@ -2128,7 +2149,7 @@ mod pending_tests {
 
     #[test]
     fn pending_comments_hand_over_to_githubs_copy() {
-        let pc = |target, body: &str| PendingComment { id: 1, target, author: "loukotal".into(), body: body.into(), action: serde_json::Value::Null, sent_at: None, error: None };
+        let pc = |target, body: &str| PendingComment { id: 1, target, author: "loukotal".into(), body: body.into(), action: serde_json::Value::Null, op: String::new(), sent_at: None, error: None };
         let user = GhUser { login: "LoukoTal".into(), ..Default::default() };
         let x = PrExtras {
             comments: vec![
@@ -2145,5 +2166,26 @@ mod pending_tests {
         assert!(!landed(&x, &pc(PendingTarget::Reply(99), "Fixed")));
         assert!(landed(&x, &pc(PendingTarget::Issue, "LGTM")));
         assert!(!landed(&x, &pc(PendingTarget::Issue, "Ship it")));
+    }
+
+    /// The server tags what it posts: `{body}\n\n<!-- better-review:op:{operationId} -->`.
+    #[test]
+    fn matches_comments_tagged_by_the_outbox() {
+        let user = GhUser { login: "loukotal".into(), ..Default::default() };
+        let op = "2be7b00b-f475-4798-8cb1-304754103892";
+        let x = PrExtras {
+            comments: vec![
+                PrComment { id: 10, path: "a.sql".into(), body: format!("whoa whoa whoa\n\n<!-- better-review:op:{op} -->"), user: user.clone(), ..Default::default() },
+                PrComment { id: 11, path: "a.sql".into(), in_reply_to_id: Some(10), body: "sound the alarm\n\n<!-- better-review:op:30239e16-c50f-4ea3-b10f-a78564a046d5 -->".into(), user: user.clone(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let range = LineRange::line(0, LineRef::new(Side::New, 10));
+        let tagged = PendingComment { id: 1, target: PendingTarget::Issue, author: "someone-else".into(), body: "edited by GitHub?".into(), action: serde_json::Value::Null, op: op.into(), sent_at: None, error: None };
+        assert!(landed(&x, &tagged), "matched by operation id regardless of text");
+        let untagged = |target, body: &str| PendingComment { id: 2, target, author: "loukotal".into(), body: body.into(), action: serde_json::Value::Null, op: String::new(), sent_at: None, error: None };
+        assert!(landed(&x, &untagged(PendingTarget::Inline(range, "a.sql".into()), "whoa whoa whoa")), "marker stripped before comparing");
+        assert!(landed(&x, &untagged(PendingTarget::Reply(10), "sound the alarm")));
+        assert_eq!(super::strip_op_marker("hi <!-- not ours -->"), "hi <!-- not ours -->");
     }
 }
