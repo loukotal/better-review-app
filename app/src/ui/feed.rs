@@ -85,6 +85,7 @@ fn feed_row(k: &'static Kit, item: &crate::types::FeedItem) -> El {
     }
     col_ = col_.child(label(body.replace('\n', " "), k.ty.ui, c.text_base).wrap().max_h(60.0).clip_soft(0.0));
     let url = item.pr_url.clone();
+    let hover_url = item.pr_url.clone();
     let id = item.id.clone();
     col()
         .key(format!("feed-{}", item.id))
@@ -99,5 +100,12 @@ fn feed_row(k: &'static Kit, item: &crate::types::FeedItem) -> El {
         .on_press(move |s: &mut State| {
             s.mark_feed_read(vec![id.clone()]);
             s.open_pr(url.clone());
+        })
+        .hover_delays(std::time::Duration::from_millis(60), std::time::Duration::ZERO)
+        .on_hover_change(move |s: &mut State, inside, tx| {
+            if inside {
+                s.prefetch(&hover_url, true);
+            }
+            tx.live_only();
         })
 }

@@ -1,6 +1,7 @@
 //! Better Review desktop: a native Rune front end over the better-review API server.
 
 mod api;
+mod cache;
 mod desktop;
 mod images;
 mod prompts;
@@ -62,6 +63,7 @@ fn main() {
                 }
                 tx.set_color_scheme(s.settings.color_scheme());
             });
+            State::restore(handle.clone());
             State::boot(handle.clone());
             update::start(handle.clone());
         })

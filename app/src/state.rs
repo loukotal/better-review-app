@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use rune::{AppHandle, TextEdit, Tx};
 use rune_kit::diff::{Annotation, DiffState, FileDiff, LineRange, LineRef, Side, parse};
@@ -12,7 +13,8 @@ use rune_kit::shell::PaneState;
 use rune_kit::{FileNode, FileTree, TreeModel};
 use serde_json::{Value, json};
 
-use crate::api::{Api, uuid};
+use crate::api::{Api, ApiResult, uuid};
+use crate::cache::{self, Begin, Part, Policy, PrCache};
 use crate::tokens::{self, AiAnnotation};
 use crate::types::*;
 
@@ -249,9 +251,12 @@ pub struct PrView {
     pub epoch: u64,
     pub url: String,
     pub tab: PrTab,
-    pub core: Load<PrCore>,
+    /// Shared with the cache, so a large diff is held once.
+    pub core: Load<Arc<PrCore>>,
     pub extras: Load<PrExtras>,
     pub detail: Load<PrDetail>,
+    /// Parts shown from the cache whose refetch hasn't landed yet (bit = `cache::Part::IDX`).
+    pub stale: u8,
     /// `None` is the full PR; otherwise a commit SHA.
     pub scope: Option<String>,
     pub mode: ViewMode,
@@ -337,6 +342,10 @@ pub struct State {
     pub scratch_review: TextEdit,
     pub fallback_diff: DiffState,
     pub fallback_tree: TreeModel<FileNode<Change>>,
+    /// PR data kept between visits, and the prefetch queue.
+    pub cache: PrCache,
+    persist_generation: u64,
+    persist_scheduled: bool,
 }
 
 impl State {
@@ -385,6 +394,9 @@ impl State {
             scratch_review: TextEdit::new(""),
             fallback_diff: DiffState::new(Vec::new()),
             fallback_tree: FileTree::new().build(Vec::<(String, Change)>::new()),
+            cache: PrCache::default(),
+            persist_generation: 0,
+            persist_scheduled: false,
         }
     }
 
@@ -444,8 +456,29 @@ impl State {
         });
     }
 
+    /// Shows the PR list and recently opened PRs saved by the last run, read off the UI thread.
+    /// What the server has already sent by then wins.
+    pub fn restore(handle: AppHandle<State>) {
+        let _ = rune::task::spawn("restore", move || {
+            let (list, prs) = cache::load(&crate::sidecar::data_dir());
+            handle.update(move |s, _| {
+                s.cache.restore(prs);
+                if let (Some(list), false) = (list, matches!(s.prs, Load::Ready(_))) {
+                    s.prs = Load::Ready(list);
+                    s.prs_version += 1;
+                    // A `prs.list` is already in flight once the server is up; mark the list as stale until it lands.
+                    s.prs_refreshing = s.api.is_some();
+                }
+            });
+        });
+    }
+
     fn after_boot(&mut self) {
         self.load_prs(false);
+        // The feed opened while the server was starting.
+        if matches!(self.feed, Load::Loading) {
+            self.load_feed(false);
+        }
         self.bg("user", |api| api.query::<Login>("user.current", Value::Null), |s, r, _| {
             s.user = r.ok().map(|u| u.login);
             true
@@ -488,9 +521,10 @@ impl State {
     // --- PR list ---------------------------------------------------------------------------
 
     pub fn load_prs(&mut self, refresh: bool) {
-        if refresh {
+        // A list on screen (possibly from disk) stays while the new one loads.
+        if refresh || matches!(self.prs, Load::Ready(_)) {
             self.prs_refreshing = true;
-        } else if !matches!(self.prs, Load::Ready(_)) {
+        } else {
             self.prs = Load::Loading;
         }
         self.bg(
@@ -505,12 +539,24 @@ impl State {
             |s, r, _| {
                 s.prs_refreshing = false;
                 match r {
-                    Ok(list) => {
+                    Ok(mut list) => {
                         let urls: Vec<String> = list.prs.iter().filter(|p| p.ci_status.is_none()).map(|p| p.url.clone()).take(100).collect();
+                        // Keep the CI dot shown (e.g. from disk) until `load_ci` replaces it.
+                        if let Load::Ready(old) = &s.prs {
+                            for p in list.prs.iter_mut().filter(|p| p.ci_status.is_none()) {
+                                p.ci_status = old.iter().find(|o| o.url == p.url).and_then(|o| o.ci_status.clone());
+                            }
+                        }
                         s.prs = Load::Ready(list.prs);
                         s.prs_version += 1;
                         if !urls.is_empty() {
                             s.load_ci(urls);
+                        }
+                        s.persist_soon();
+                        // Warm the first few rows so opening one is instant.
+                        let warm: Vec<String> = s.visible_prs().iter().take(3).map(|p| p.url.clone()).collect();
+                        for url in warm {
+                            s.prefetch(&url, false);
                         }
                     }
                     Err(e) => {
@@ -536,6 +582,7 @@ impl State {
                     }
                 }
                 s.prs_version += 1;
+                s.persist_soon();
                 true
             },
         );
@@ -568,17 +615,23 @@ impl State {
         if self.pr.as_ref().is_some_and(|p| p.url == url) {
             return;
         }
+        // The list (from disk) is clickable while the server starts; open it once it is up.
+        if self.api.is_none() {
+            self.pending_pr = Some(url);
+            return;
+        }
         let epoch = self.next_epoch;
         self.next_epoch += 1;
         let mut diff = DiffState::new(Vec::new());
         diff.set_mode(self.settings.diff_mode());
-        self.pr = Some(PrView {
+        let mut pr = PrView {
             epoch,
             url: url.clone(),
             tab: PrTab::Changes,
             core: Load::Loading,
             extras: Load::Loading,
             detail: Load::Loading,
+            stale: 0,
             scope: None,
             mode: ViewMode::Original,
             commit_diffs: HashMap::new(),
@@ -608,87 +661,184 @@ impl State {
             merge_busy: false,
             open_select: None,
             client_id: uuid(),
-        });
-        let u = url.clone();
-        self.bg_pr(
-            "pr.core",
-            move |api| {
-                api.query::<PrCore>("pr.core", json!({ "url": u }))
-            },
-            |pr, core, tx| {
-                tx.instant();
-                match core {
-                    Ok(core) => {
-                        // `FileDiff` is !Send (it shares sources via Rc), so parse here.
-                        pr.set_files(parse(&core.diff));
-                        pr.core = Load::Ready(core);
-                    }
-                    Err(e) => pr.core = Load::Failed(e),
+        };
+        // Show what was cached at once (only successes are cached); the fetches below replace it.
+        self.cache.opened(&url);
+        let mut seeded = [false; 3];
+        if let Some(e) = self.cache.get(&url) {
+            if let Some(x) = e.extras.clone() {
+                pr.extras = Load::Ready(x);
+                seeded[PrExtras::IDX] = true;
+            }
+            if let Some(d) = e.detail.clone() {
+                pr.detail = Load::Ready(d);
+                seeded[PrDetail::IDX] = true;
+            }
+            if let Some(c) = e.core.clone() {
+                pr.set_files(parse(&c.diff));
+                pr.core = Load::Ready(c);
+                seeded[<Arc<PrCore>>::IDX] = true;
+            }
+            pr.sync_annotations();
+        }
+        self.pr = Some(pr);
+        let begun = [self.fetch_core(&url, Policy::Open), self.fetch_extras(&url, Policy::Open), self.fetch_detail(&url, Policy::Open, false)];
+        if let Some(pr) = self.pr.as_mut() {
+            for (i, b) in begun.iter().enumerate() {
+                if seeded[i] && *b != Begin::Fresh {
+                    pr.stale |= 1 << i;
                 }
-                true
-            },
-        );
-        self.refresh_extras();
-        self.refresh_detail();
+            }
+        }
+        self.persist_soon();
         self.start_session();
         self.heartbeat_loop();
     }
 
     pub fn refresh_extras(&mut self) {
         let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
-        self.bg_pr("pr.extras", move |api| api.query::<PrExtras>("pr.extras", json!({ "url": url })), |pr, r, _| {
-            pr.extras = match r {
-                Ok(x) => Load::Ready(x),
-                Err(e) => Load::Failed(e),
-            };
-            pr.drop_landed_pending();
-            pr.sync_annotations();
-            true
-        });
+        self.fetch_extras(&url, Policy::Force);
     }
 
     pub fn refresh_detail(&mut self) {
         let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
-        self.bg_pr("prDetail", move |api| api.query::<PrDetail>("prDetail.get", json!({ "url": url })), |pr, r, _| {
-            pr.detail = match r {
-                Ok(x) => Load::Ready(x),
-                Err(e) => Load::Failed(e),
-            };
-            pr.settle_optimistic();
-            true
-        });
+        self.fetch_detail(&url, Policy::Force, false);
     }
 
     pub fn refresh_pr(&mut self) {
         let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
-        let u2 = url.clone();
-        self.bg_pr(
-            "prDetail.refresh",
-            move |api| api.mutate::<PrDetail>("prDetail.refresh", json!({ "url": u2 })),
-            |pr, r, _| {
-                if let Ok(d) = r {
-                    pr.detail = Load::Ready(d);
+        self.fetch_detail(&url, Policy::Force, true);
+        self.fetch_core(&url, Policy::Force);
+        self.fetch_extras(&url, Policy::Force);
+    }
+
+    // --- PR data: cache, refetch, prefetch -------------------------------------------------
+
+    /// Fetches one part of a PR into the cache (or joins/skips per `policy`). The response is
+    /// applied to the view only while that PR is open and only if no newer response has landed.
+    fn fetch<T: Part + Send + 'static>(
+        &mut self,
+        url: &str,
+        policy: Policy,
+        name: &str,
+        work: impl FnOnce(&Api, &str) -> ApiResult<T> + Send + 'static,
+        apply: fn(&mut PrView, Result<T, String>, &mut Tx),
+    ) -> Begin {
+        // Without a server nothing would land, and a request counted in flight would be joined.
+        if self.api.is_none() {
+            return Begin::Fresh;
+        }
+        let begin = self.cache.begin::<T>(url, policy, Instant::now());
+        let Begin::Started(seq) = begin else { return begin };
+        let (u, u2) = (url.to_owned(), url.to_owned());
+        let prefetch = policy == Policy::Prefetch;
+        self.bg(name, move |api| work(api, &u), move |s, r, tx| {
+            let open = s.pr.as_ref().map(|p| p.url.clone());
+            let landed = s.cache.land::<T>(&u2, seq, &r, Instant::now(), open.as_deref());
+            if T::IDX != <Arc<PrCore>>::IDX && landed.newest && r.is_ok() && s.cache.is_opened(&u2) {
+                s.persist_soon();
+            }
+            if prefetch && let Some(n) = s.cache.prefetching.get_mut(&u2) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    s.cache.prefetching.remove(&u2);
                 }
-                true
-            },
-        );
-        self.bg_pr(
-            "pr.core",
-            move |api| {
-                api.query::<PrCore>("pr.core", json!({ "url": url }))
-            },
-            |pr, core, _| {
-                if let Ok(core) = core {
-                    let changed = pr.core.ready().map(|c| c.head_sha != core.head_sha).unwrap_or(true);
-                    if changed && pr.scope.is_none() && pr.mode == ViewMode::Original {
-                        pr.set_files(parse(&core.diff));
+            }
+            let mut changed = false;
+            if let Some(pr) = s.pr.as_mut().filter(|p| p.url == u2) {
+                if landed.idle && pr.stale & (1 << T::IDX) != 0 {
+                    pr.stale &= !(1 << T::IDX);
+                    changed = true;
+                }
+                if landed.newest {
+                    apply(pr, r, tx);
+                    changed = true;
+                }
+            }
+            s.pump_prefetch();
+            changed
+        });
+        begin
+    }
+
+    fn fetch_core(&mut self, url: &str, policy: Policy) -> Begin {
+        self.fetch(url, policy, "pr.core", |api, u| api.query::<PrCore>("pr.core", json!({ "url": u })).map(Arc::new), PrView::apply_core)
+    }
+
+    fn fetch_extras(&mut self, url: &str, policy: Policy) -> Begin {
+        self.fetch(url, policy, "pr.extras", |api, u| api.query::<PrExtras>("pr.extras", json!({ "url": u })), PrView::apply_extras)
+    }
+
+    /// `refresh` asks the server to bypass its own cache (`prDetail.refresh`).
+    fn fetch_detail(&mut self, url: &str, policy: Policy, refresh: bool) -> Begin {
+        let name = if refresh { "prDetail.refresh" } else { "prDetail" };
+        self.fetch(
+            url,
+            policy,
+            name,
+            move |api, u| if refresh { api.mutate::<PrDetail>("prDetail.refresh", json!({ "url": u })) } else { api.query::<PrDetail>("prDetail.get", json!({ "url": u })) },
+            PrView::apply_detail,
+        )
+    }
+
+    /// Starts loading a PR the user is likely to open (hover, keyboard selection, list warm-up).
+    /// `front` puts direct intent ahead of warm-up. Recently fetched parts are skipped.
+    pub fn prefetch(&mut self, url: &str, front: bool) {
+        if self.api.is_none() {
+            return;
+        }
+        let url = canonical_pr_url(url);
+        if parse_pr_url(&url).is_none() || self.pr.as_ref().is_some_and(|p| p.url == url) {
+            return;
+        }
+        let now = Instant::now();
+        let c = &self.cache;
+        if !(c.wants::<Arc<PrCore>>(&url, Policy::Prefetch, now) || c.wants::<PrExtras>(&url, Policy::Prefetch, now) || c.wants::<PrDetail>(&url, Policy::Prefetch, now)) {
+            return;
+        }
+        self.cache.enqueue(url, front);
+        self.pump_prefetch();
+    }
+
+    /// Starts queued prefetches, a few PRs at a time, and none while the open PR is still
+    /// loading its first data, so prefetching never delays the PR on screen.
+    fn pump_prefetch(&mut self) {
+        if self.pr.as_ref().is_some_and(|p| p.core.is_loading() || p.extras.is_loading() || p.detail.is_loading()) {
+            return;
+        }
+        while self.cache.prefetching.len() < cache::PREFETCH_PRS {
+            let Some(url) = self.cache.queue.pop_front() else { break };
+            if self.pr.as_ref().is_some_and(|p| p.url == url) {
+                continue;
+            }
+            let begun = [self.fetch_core(&url, Policy::Prefetch), self.fetch_extras(&url, Policy::Prefetch), self.fetch_detail(&url, Policy::Prefetch, false)];
+            let n = begun.iter().filter(|b| matches!(b, Begin::Started(_))).count() as u8;
+            if n > 0 {
+                self.cache.prefetching.insert(url, n);
+            }
+        }
+    }
+
+    /// Writes the PR list and recently opened PRs to disk a moment from now (coalesced), off the UI thread.
+    pub fn persist_soon(&mut self) {
+        if self.persist_scheduled {
+            return;
+        }
+        self.persist_scheduled = true;
+        let h = self.handle.clone();
+        let _ = rune::task::spawn_after("persist-wait", std::time::Duration::from_secs(2), move || {
+            h.update_if(|s, _| {
+                s.persist_scheduled = false;
+                s.persist_generation += 1;
+                let snap = cache::Snapshot { generation: s.persist_generation, list: s.prs.ready().cloned(), prs: s.cache.snapshot() };
+                let _ = rune::task::spawn("persist", move || {
+                    if let Err(e) = cache::save(&crate::sidecar::data_dir(), snap) {
+                        eprintln!("better-review: could not save the PR cache: {e}");
                     }
-                    pr.core = Load::Ready(core);
-                }
-                true
-            },
-        );
-        self.refresh_extras();
+                });
+                false
+            });
+        });
     }
 
     /// Keeps a visible-client lease on the GitHub outbox for this PR while it is open.
@@ -1611,7 +1761,55 @@ impl State {
     }
 }
 
+/// A failed fetch: data already on screen (cached, or from an earlier load) stays and the error
+/// shows as the PR's notice; with nothing to show, the part fails as before.
+fn fail<T>(slot: &mut Load<T>, notice: &mut Option<(bool, String)>, e: String) {
+    if matches!(slot, Load::Ready(_)) {
+        *notice = Some((false, e));
+    } else {
+        *slot = Load::Failed(e);
+    }
+}
+
 impl PrView {
+    fn apply_core(&mut self, r: Result<Arc<PrCore>, String>, tx: &mut Tx) {
+        let core = match r {
+            Ok(core) => core,
+            Err(e) => return fail(&mut self.core, &mut self.notice, e),
+        };
+        tx.instant();
+        let shown = self.core.ready();
+        // Same revision: keep the diff state (scroll, selection, collapsed files, composer).
+        let changed = shown.is_none_or(|c| c.head_sha != core.head_sha || c.diff != core.diff);
+        if changed && shown.is_some() && self.composer.as_ref().is_some_and(|c| !c.edit.text.trim().is_empty()) {
+            // Swapping the diff would drop the comment being written and move its lines; keep
+            // the revision it is anchored to (the cache already has the new one).
+            self.notice = Some((false, "This pull request changed while you were writing a comment. Send or cancel it, then press Refresh (⌘R) to load the latest changes.".into()));
+            return;
+        }
+        if changed && self.scope.is_none() && self.mode == ViewMode::Original {
+            self.set_files(parse(&core.diff));
+        }
+        self.core = Load::Ready(core);
+    }
+
+    fn apply_extras(&mut self, r: Result<PrExtras, String>, _: &mut Tx) {
+        match r {
+            Ok(x) => self.extras = Load::Ready(x),
+            Err(e) => fail(&mut self.extras, &mut self.notice, e),
+        }
+        self.drop_landed_pending();
+        self.sync_annotations();
+    }
+
+    fn apply_detail(&mut self, r: Result<PrDetail, String>, _: &mut Tx) {
+        match r {
+            Ok(d) => self.detail = Load::Ready(d),
+            Err(e) => fail(&mut self.detail, &mut self.notice, e),
+        }
+        self.settle_optimistic();
+    }
+
     pub fn head_sha(&self) -> Option<String> {
         self.core.ready().map(|c| c.head_sha.clone()).filter(|s| !s.is_empty())
     }

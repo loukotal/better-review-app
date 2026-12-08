@@ -297,6 +297,7 @@ fn on_watch(
         let new_requests = new_review_requests(&mut s.desktop.requested, &list.prs, seeded);
         s.prs = Load::Ready(list.prs);
         s.prs_version += 1;
+        s.persist_soon();
         for p in &new_requests {
             if s.settings.notify.review_requests {
                 notify(&format!("req-{}", p.url), &format!("{} requested your review", p.author.login), &format!("{} #{} · {}", p.repository.name, p.number, p.title), Some(&p.url));
@@ -383,6 +384,10 @@ pub fn start_review_from_list(s: &mut State, url: String) {
 }
 
 fn begin_ai_review(s: &mut State, url: String) {
+    // The list (from disk) shows before the server is up; nothing could start the review yet.
+    if s.api.is_none() {
+        return;
+    }
     s.desktop.prereview.insert(url.clone(), PreReview::Running);
     s.desktop.version += 1;
     let mut input = json!({ "prUrl": url, "simplifiedEnglish": s.ste100 });
@@ -557,13 +562,24 @@ fn quick_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
         }
         Key::Down => {
             s.desktop.quick_picked = (s.desktop.quick_picked + 1).min(n.saturating_sub(1));
+            prefetch_picked(s);
             true
         }
         Key::Up => {
             s.desktop.quick_picked = s.desktop.quick_picked.saturating_sub(1);
+            prefetch_picked(s);
             true
         }
         _ => false,
+    }
+}
+
+/// Starts loading the highlighted quick-open item, as hovering a list row does.
+fn prefetch_picked(s: &mut State) {
+    let items = quick_items(s);
+    if let Some(it) = items.get(s.desktop.quick_picked.min(items.len().saturating_sub(1))) {
+        let url = it.url.clone();
+        s.prefetch(&url, true);
     }
 }
 
@@ -577,7 +593,10 @@ fn quick_view(s: &State, cx: &mut Cx<State>) -> El {
         .width(None)
         .placeholder("Search pull requests or paste a GitHub link")
         .on_edit(|s: &mut State| &mut s.desktop.quick_query)
-        .on_change(|s: &mut State, _| s.desktop.quick_picked = 0)
+        .on_change(|s: &mut State, _| {
+            s.desktop.quick_picked = 0;
+            prefetch_picked(s);
+        })
         .on_submit(|s: &mut State, _| {
             let items = quick_items(s);
             if let Some(it) = items.get(s.desktop.quick_picked.min(items.len().saturating_sub(1))) {
@@ -593,6 +612,7 @@ fn quick_view(s: &State, cx: &mut Cx<State>) -> El {
     }
     for (i, it) in items.into_iter().enumerate() {
         let url = it.url.clone();
+        let hover_url = it.url.clone();
         let mut top = row().w_full().gap(8.0).items_center();
         if it.waiting {
             top = top.child(Badge::new("Review").variant(BadgeVariant::Warning).build(k));
@@ -612,7 +632,13 @@ fn quick_view(s: &State, cx: &mut Cx<State>) -> El {
                 .hover_fill(c.surface_hover)
                 .child(top)
                 .child(crate::ui::label(it.detail, k.ty.small, c.text_faint).truncate())
-                .on_press(move |s: &mut State| open_quick(s, url.clone())),
+                .on_press(move |s: &mut State| open_quick(s, url.clone()))
+                .on_hover_change(move |s: &mut State, inside, tx| {
+                    if inside {
+                        s.prefetch(&hover_url, true);
+                    }
+                    tx.live_only();
+                }),
         );
     }
     col()

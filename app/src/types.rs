@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CiStatus {
     pub passed: u32,
@@ -13,7 +13,7 @@ pub struct CiStatus {
     pub state: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Repository {
     pub name: String,
@@ -21,13 +21,13 @@ pub struct Repository {
     pub name_with_owner: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Login {
     pub login: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SearchedPr {
     pub review_decision: Option<String>,
@@ -53,7 +53,7 @@ pub struct PrList {
     pub prs: Vec<SearchedPr>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GhUser {
     pub login: String,
@@ -98,7 +98,7 @@ pub struct PrCore {
 }
 
 /// Inline review comment (REST shape, snake_case).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PrComment {
     pub id: u64,
@@ -120,7 +120,7 @@ pub struct PrComment {
     pub thread_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct IssueComment {
     pub id: u64,
@@ -130,7 +130,7 @@ pub struct IssueComment {
     pub created_at: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CheckRun {
     pub name: String,
@@ -138,7 +138,7 @@ pub struct CheckRun {
     pub conclusion: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrStatus {
     pub review_decision: Option<String>,
@@ -153,7 +153,7 @@ pub struct PrStatus {
     pub checks: Vec<CheckRun>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrExtras {
     pub comments: Vec<PrComment>,
@@ -162,7 +162,7 @@ pub struct PrExtras {
 }
 
 /// `{ status: "available", data } | { status: "unavailable", message }`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Section<T> {
     pub status: String,
@@ -185,14 +185,14 @@ pub struct Actor {
     pub database_id: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Ref {
     pub name: String,
     pub sha: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrMetadata {
     pub id: String,
@@ -208,14 +208,14 @@ pub struct PrMetadata {
     pub base: Ref,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Label {
     pub name: String,
     pub color: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DetailCheck {
     pub id: String,
@@ -226,7 +226,7 @@ pub struct DetailCheck {
     pub url: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DetailReview {
     pub id: String,
@@ -244,7 +244,7 @@ pub struct MergeAction {
     pub method: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MergeActionState {
     pub action: MergeAction,
@@ -252,7 +252,7 @@ pub struct MergeActionState {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MergeCapabilities {
     pub allowed_methods: Vec<String>,
@@ -262,7 +262,7 @@ pub struct MergeCapabilities {
     pub actions: Vec<MergeActionState>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrDetail {
     pub url: String,
@@ -276,7 +276,7 @@ pub struct PrDetail {
 }
 
 /// Whether the viewer may change the PR's draft status (author, or write access).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StageCapabilities {
     pub can_set_draft: bool,

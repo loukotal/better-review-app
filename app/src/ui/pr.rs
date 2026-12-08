@@ -122,7 +122,8 @@ fn header(s: &State, k: &'static Kit) -> El {
     let url = p.url.clone();
     line1 = line1
         .child(Button::new("GitHub").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |_: &mut State| open_external(&url)).build(k))
-        .child(Button::new("Refresh").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘R").on_press(|s: &mut State| s.refresh_pr()).build(k));
+        // "Refreshing…" while cached data is on screen and its refetch is out.
+        .child(Button::new(if p.stale != 0 { "Refreshing…" } else { "Refresh" }).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘R").on_press(|s: &mut State| s.refresh_pr()).build(k));
     let approved = if p.optimistic_approved {
         Some("APPROVED".to_owned())
     } else {

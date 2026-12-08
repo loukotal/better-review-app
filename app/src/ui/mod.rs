@@ -122,13 +122,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit(s, cx);
     set_syntax(s, k);
     set_files(s);
-    match &s.boot {
-        Boot::Ready => {}
+    // With a PR list saved by the last run, the sidebar shows it while the server starts.
+    let booting = match &s.boot {
+        Boot::Ready => None,
+        Boot::Starting(msg) if matches!(s.prs, Load::Ready(_)) => Some(msg.as_str()),
         Boot::Starting(msg) => return boot_screen(k, msg, None),
         Boot::Failed(err) => return boot_screen(k, "Could not start the review server", Some(err)),
-    }
+    };
     let mut layer = Vec::new();
     let main = match s.page {
+        _ if booting.is_some() => boot_pane(s, k, booting.unwrap_or_default()),
         Page::Pr if s.pr.is_some() => pr::view(s, k, &mut layer),
         Page::Feed => feed::view(s, k),
         Page::Settings => settings::view(s, k),
@@ -228,6 +231,16 @@ fn boot_screen(k: &Kit, msg: &str, err: Option<&String>) -> El {
                     State::boot(s.handle.clone());
                 }).build(k));
         }
+    }
+    col().w_full().h_full().center().fill(c.bg_base).padding(24.0).child(body)
+}
+
+/// The main pane while the server starts behind a saved PR list.
+fn boot_pane(s: &State, k: &Kit, msg: &str) -> El {
+    let c = &k.c;
+    let mut body = col().gap(10.0).items_center().child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(label(msg, k.ty.ui, c.text_muted)));
+    if let Some(url) = &s.pending_pr {
+        body = body.child(label(format!("Opens {} when it is ready", url.trim_start_matches("https://github.com/")), k.ty.small, c.text_faint));
     }
     col().w_full().h_full().center().fill(c.bg_base).padding(24.0).child(body)
 }
@@ -413,6 +426,7 @@ fn pr_row(s: &State, k: &'static Kit, p: &SearchedPr) -> El {
     let c = &k.c;
     let selected = s.pr.as_ref().is_some_and(|x| x.url == p.url) && s.page == Page::Pr;
     let url = p.url.clone();
+    let (hover_url, focus_url) = (p.url.clone(), p.url.clone());
     let mut meta = row()
         .w_full()
         .gap(6.0)
@@ -464,6 +478,19 @@ fn pr_row(s: &State, k: &'static Kit, p: &SearchedPr) -> El {
         .child(title)
         .child(meta)
         .on_press(move |s: &mut State| s.open_pr(url.clone()))
+        // Intent to open: start loading it (a short rest, so sweeping across the list doesn't).
+        .hover_delays(std::time::Duration::from_millis(60), std::time::Duration::ZERO)
+        .on_hover_change(move |s: &mut State, inside, tx| {
+            if inside {
+                s.prefetch(&hover_url, true);
+            }
+            tx.live_only();
+        })
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            if focused && tx.focus_visible() {
+                s.prefetch(&focus_url, true);
+            }
+        })
 }
 
 /// The PR row's "start AI review" button.
