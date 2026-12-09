@@ -342,6 +342,31 @@ pub fn save(dir: &Path, snap: Snapshot) -> std::io::Result<()> {
 }
 
 /// Temp file in the same directory, then rename, so a crash never leaves half a file.
+/// The open tabs, in strip order, and which one was shown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedTabs {
+    pub tabs: Vec<SavedTab>,
+    pub active: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub url: String,
+    pub preview: bool,
+}
+
+pub fn tabs_path(dir: &Path) -> PathBuf {
+    dir.join("tabs.json")
+}
+
+pub fn load_tabs(dir: &Path) -> SavedTabs {
+    std::fs::read(tabs_path(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_tabs(dir: &Path, tabs: &SavedTabs) -> std::io::Result<()> {
+    write_atomic(&tabs_path(dir), &serde_json::to_vec(tabs)?)
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));

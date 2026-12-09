@@ -147,7 +147,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (Page::Settings, _) => "Settings".into(),
         _ => "Better Review".into(),
     };
-    let mut toolbar = Toolbar::new().title(title);
+    let mut toolbar = if s.tabs.is_empty() { Toolbar::new().title(title) } else { Toolbar::new().center(tab_strip(s, k)) };
     if s.page == Page::Pr && s.pr.is_some() {
         let ai = if s.desktop.chat_popped {
             Button::new("AI Review ↗").on_press_tx(|s: &mut State, tx: &mut Tx| crate::desktop::pop_out_chat(s, tx))
@@ -183,6 +183,75 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pane_motion(PaneMotion::new())
         .reduced_motion(cx.is_reduced_motion());
     rune_kit::root(split.build(k), layer)
+}
+
+/// Octicons' `git-pull-request-16` (MIT), the mark on each PR tab.
+static PR_ICON: rune::Icon = rune::Icon {
+    name: "br-pull-request",
+    view: 16.0,
+    body: r#"<path fill="currentColor" d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z"/>"#,
+};
+
+/// Open PRs as browser-style tabs across the titlebar, each with its AI review's state.
+fn tab_strip(s: &State, k: &'static Kit) -> El {
+    use rune_kit::shell::{TabItem, TabItemStatus, TabOrientation, TabStrip};
+    let active = if s.page == Page::Pr { s.pr.as_ref().map(|p| p.url.as_str()) } else { None };
+    let items: Vec<TabItem<'_, State>> = s
+        .tabs
+        .iter()
+        .map(|t| {
+            let view = if active == Some(t.url.as_str()) { s.pr.as_ref() } else { t.parked.as_ref() };
+            let short = crate::state::parse_pr_url(&t.url).map(|(_, repo, n)| format!("{repo} #{n}")).unwrap_or_else(|| t.url.clone());
+            let title = s
+                .cache
+                .get(&t.url)
+                .and_then(|e| e.detail.as_ref())
+                .and_then(|d| d.metadata.get())
+                .map(|m| m.title.clone())
+                .or_else(|| s.prs.ready().and_then(|l| l.iter().find(|p| p.url == t.url)).map(|p| p.title.clone()));
+            let chat = view.and_then(|v| v.chat.render.as_ref());
+            let running = chat.is_some_and(|r| r.running) || view.is_some_and(|v| v.chat.sending.is_some()) || matches!(s.desktop.prereview.get(&t.url), Some(crate::desktop::PreReview::Running));
+            let status = if running {
+                Some(TabItemStatus::Busy)
+            } else if chat.is_some_and(|r| r.failure.is_some()) {
+                Some(TabItemStatus::Failed)
+            } else if t.unread {
+                Some(TabItemStatus::Unread)
+            } else {
+                None
+            };
+            let mut help = match &title {
+                Some(title) => format!("{short} · {title}"),
+                None => short.clone(),
+            };
+            if t.preview {
+                help.push_str("\nPreview: the next PR you open replaces it. Double-click to keep it open.");
+            }
+            TabItem::new(t.url.clone(), title.map(|title| format!("#{} {title}", short.rsplit('#').next().unwrap_or_default())).unwrap_or(short)).icon(&PR_ICON).status(status).help(help)
+        })
+        .collect();
+    TabStrip::new("pr-tabs", TabOrientation::Horizontal)
+        .tabs(items)
+        .active(active)
+        .drag_state(&s.tab_drag, |s: &mut State| &mut s.tab_drag)
+        .label("Open pull requests")
+        .on_select(|s: &mut State, id: &str, _| s.show_tab(id))
+        .on_close(|s: &mut State, id: &str, _| s.close_tab(id))
+        .on_double_click(|s: &mut State, id: &str, _| {
+            if let Some(t) = s.tabs.iter_mut().find(|t| t.url == id) {
+                t.preview = false;
+            }
+            s.persist_soon();
+        })
+        .on_reorder(|s: &mut State, r: rune_kit::shell::TabReorder, _| {
+            if r.from < s.tabs.len() {
+                let t = s.tabs.remove(r.from);
+                s.tabs.insert(r.to.min(s.tabs.len()), t);
+                s.persist_soon();
+            }
+        })
+        .build(k)
+        .key("pr-tabs")
 }
 
 #[cfg(test)]
@@ -572,6 +641,17 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             open_settings(s);
         }
+        return true;
+    }
+    // ⌘W closes the PR's tab; ⌃Tab / ⌃⇧Tab go to the next / previous tab.
+    if ev.is_command('w') && !ev.mods.shift && s.page == Page::Pr {
+        if let Some(url) = s.pr.as_ref().map(|p| p.url.clone()) {
+            s.close_tab(&url);
+            return true;
+        }
+    }
+    if ev.key == rune::Key::Tab && ev.mods.ctrl && !s.tabs.is_empty() {
+        s.cycle_tab(!ev.mods.shift);
         return true;
     }
     // ⌘F finds in the diff; ⌘G / ⇧⌘G go to the next / previous match.

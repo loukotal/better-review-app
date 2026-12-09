@@ -237,12 +237,12 @@ pub fn notify(id: &str, title: &str, body: &str, url: Option<&str>) {
 
 /// Called with each transcript update of the open PR's chat: a review that just finished
 /// while you're elsewhere gets a notification.
-pub fn chat_settled(s: &State, was_running: bool, render: &ChatRender) {
-    if !was_running || render.running || !s.settings.notify.ai_reviews || rune_notify::app_focused() {
+/// A review in the chat finished: notify unless it was in front of you (a background tab
+/// counts as not in front of you).
+pub fn chat_settled(s: &State, was_running: bool, render: &ChatRender, url: &str, title: &str, shown: bool) {
+    if !was_running || render.running || !s.settings.notify.ai_reviews || (shown && rune_notify::app_focused()) {
         return;
     }
-    let Some(pr) = s.pr.as_ref() else { return };
-    let title = pr.core.ready().map(|c| format!("{}#{}", c.info.repo, c.info.number())).unwrap_or_else(|| pr.url.clone());
     let n = render.annotations.len();
     let body = match (&render.failure, n) {
         (Some(f), _) => format!("Failed: {f}"),
@@ -250,7 +250,7 @@ pub fn chat_settled(s: &State, was_running: bool, render: &ChatRender) {
         (None, 1) => "Finished — 1 finding".into(),
         (None, n) => format!("Finished — {n} findings"),
     };
-    notify(&format!("ai-{}", pr.url), &format!("AI review · {title}"), &body, Some(&pr.url));
+    notify(&format!("ai-{url}"), &format!("AI review · {title}"), &body, Some(url));
 }
 
 // ---------------------------------------------------------------------------------------------

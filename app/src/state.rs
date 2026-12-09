@@ -249,6 +249,25 @@ pub struct PendingComment {
     pub error: Option<String>,
 }
 
+/// An open PR in the tab strip.
+pub struct Tab {
+    pub url: String,
+    /// A preview tab is replaced by the next PR opened, until something is done in it.
+    pub preview: bool,
+    /// Its view while another tab is shown (`None` for the active tab, or one restored from
+    /// disk that hasn't been shown yet).
+    pub parked: Option<PrView>,
+    /// An AI review finished while the tab was in the background.
+    pub unread: bool,
+}
+
+/// Stops what a PR view runs in the background (its chat stream) before it is dropped.
+fn retire(pr: PrView) {
+    if let Some(stop) = &pr.chat.stop {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct PrView {
     pub epoch: u64,
     pub url: String,
@@ -319,7 +338,11 @@ pub struct State {
     pub list_filter: ListFilter,
     pub pr_query: TextEdit,
     pub url_input: TextEdit,
+    /// The PR shown. Other open PRs wait in `tabs`, each holding its view.
     pub pr: Option<PrView>,
+    /// Open PRs, in strip order; the active one's view is `pr`.
+    pub tabs: Vec<Tab>,
+    pub tab_drag: rune_kit::shell::TabDragState,
     pub next_epoch: u64,
     pub feed: Load<FeedList>,
     pub feed_unread_only: bool,
@@ -375,6 +398,8 @@ impl State {
             pr_query: TextEdit::new(""),
             url_input: TextEdit::new(""),
             pr: None,
+            tabs: Vec::new(),
+            tab_drag: Default::default(),
             next_epoch: 1,
             feed: Load::Idle,
             feed_unread_only: false,
@@ -435,9 +460,10 @@ impl State {
         done: impl FnOnce(&mut PrView, T, &mut Tx) -> bool + Send + 'static,
     ) {
         let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
-        self.bg(name, work, move |s, r, tx| match s.pr.as_mut() {
-            Some(pr) if pr.epoch == epoch => done(pr, r, tx),
-            _ => false,
+        // A tab moved to the background still gets its results.
+        self.bg(name, work, move |s, r, tx| match s.pr_by_epoch(epoch) {
+            Some(pr) => done(pr, r, tx),
+            None => false,
         });
     }
 
@@ -469,8 +495,17 @@ impl State {
     pub fn restore(handle: AppHandle<State>) {
         let _ = rune::task::spawn("restore", move || {
             let (list, prs) = cache::load(&crate::sidecar::data_dir());
+            let tabs = cache::load_tabs(&crate::sidecar::data_dir());
             handle.update(move |s, _| {
                 s.cache.restore(prs);
+                // Reopen last run's tabs (they load when shown), unless a PR was opened meanwhile.
+                if s.tabs.is_empty() {
+                    s.tabs = tabs.tabs.into_iter().map(|t| Tab { url: t.url, preview: t.preview, parked: None, unread: false }).collect();
+                    let launched = std::env::args().skip(1).any(|a| pr_from_link(&a).is_some());
+                    if !launched && s.pr.is_none() && s.pending_pr.is_none() && let Some(url) = tabs.active.filter(|u| s.tabs.iter().any(|t| &t.url == u)) {
+                        s.show_tab(&url);
+                    }
+                }
                 if let (Some(list), false) = (list, matches!(s.prs, Load::Ready(_))) {
                     s.prs = Load::Ready(list);
                     s.prs_version += 1;
@@ -619,10 +654,20 @@ impl State {
 
     // --- PR -------------------------------------------------------------------------------
 
+    /// Opens a PR in a preview tab (replacing the current preview), or shows its tab.
     pub fn open_pr(&mut self, url: String) {
+        self.open_pr_tab(url, false);
+    }
+
+    /// Opens a PR; `keep` gives it a tab of its own rather than the preview tab.
+    pub fn open_pr_tab(&mut self, url: String, keep: bool) {
         let url = canonical_pr_url(&url);
         self.page = Page::Pr;
-        if self.pr.as_ref().is_some_and(|p| p.url == url) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.url == url) {
+            if keep {
+                t.preview = false;
+            }
+            self.show_tab(&url);
             return;
         }
         // The list (from disk) is clickable while the server starts; open it once it is up.
@@ -630,6 +675,130 @@ impl State {
             self.pending_pr = Some(url);
             return;
         }
+        let active = self.pr.as_ref().and_then(|p| self.tabs.iter().position(|t| t.url == p.url));
+        let tab = Tab { url: url.clone(), preview: !keep, parked: None, unread: false };
+        match active {
+            // The preview tab gives its place to the new PR.
+            Some(i) if self.tabs[i].preview => {
+                if let Some(pr) = self.pr.take() {
+                    retire(pr);
+                }
+                self.tabs[i] = tab;
+            }
+            Some(i) => self.tabs.insert(i + 1, tab),
+            None => self.tabs.push(tab),
+        }
+        self.park();
+        self.load_pr(url);
+        self.persist_soon();
+    }
+
+    /// Puts the shown PR's view back in its tab (or drops it when it has none).
+    fn park(&mut self) {
+        let Some(pr) = self.pr.take() else { return };
+        match self.tabs.iter_mut().find(|t| t.url == pr.url) {
+            Some(t) => t.parked = Some(pr),
+            None => retire(pr),
+        }
+    }
+
+    /// Shows an open tab: its parked view as it was left (catching up on anything stale), or
+    /// a fresh load when it has none yet.
+    pub fn show_tab(&mut self, url: &str) {
+        self.page = Page::Pr;
+        if self.pr.as_ref().is_some_and(|p| p.url == url) {
+            return;
+        }
+        let Some(i) = self.tabs.iter().position(|t| t.url == url) else { return };
+        if self.api.is_none() {
+            self.pending_pr = Some(url.to_owned());
+            return;
+        }
+        self.park();
+        self.tabs[i].unread = false;
+        match self.tabs[i].parked.take() {
+            Some(pr) => {
+                self.pr = Some(pr);
+                self.cache.opened(url);
+                // Refetch what went stale while it was hidden; fresh parts are skipped.
+                self.fetch_core(url, Policy::Open);
+                self.fetch_extras(url, Policy::Open);
+                self.fetch_detail(url, Policy::Open, false);
+                let pr = self.pr.as_mut().expect("just shown");
+                if pr.chat.session_id.is_none() && !pr.chat.starting {
+                    self.start_session();
+                } else {
+                    self.follow_when_ready();
+                }
+                self.heartbeat_loop();
+                self.fill_heads();
+            }
+            None => self.load_pr(url.to_owned()),
+        }
+        self.persist_soon();
+    }
+
+    /// Closes a tab; closing the shown one shows its neighbour (or the home page).
+    pub fn close_tab(&mut self, url: &str) {
+        let Some(i) = self.tabs.iter().position(|t| t.url == url) else { return };
+        let tab = self.tabs.remove(i);
+        if let Some(pr) = tab.parked {
+            retire(pr);
+        }
+        if self.pr.as_ref().is_some_and(|p| p.url == url) {
+            if let Some(pr) = self.pr.take() {
+                retire(pr);
+            }
+            match self.tabs.get(i).or_else(|| i.checked_sub(1).and_then(|j| self.tabs.get(j))).map(|t| t.url.clone()) {
+                Some(next) => self.show_tab(&next),
+                None => self.page = Page::Home,
+            }
+        }
+        self.persist_soon();
+    }
+
+    /// Keeps the shown PR's tab: something was done in it, so the next PR opens beside it.
+    pub fn keep_tab(&mut self) {
+        let Some(url) = self.pr.as_ref().map(|p| p.url.clone()) else { return };
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.url == url && t.preview) {
+            t.preview = false;
+            self.persist_soon();
+        }
+    }
+
+    /// Shows the next (or previous) tab, wrapping.
+    pub fn cycle_tab(&mut self, forward: bool) {
+        let n = self.tabs.len();
+        if n == 0 {
+            return;
+        }
+        let at = self.pr.as_ref().and_then(|p| self.tabs.iter().position(|t| t.url == p.url));
+        let next = match at {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None => 0,
+        };
+        let url = self.tabs[next].url.clone();
+        self.show_tab(&url);
+    }
+
+    /// The view of the PR loaded as `epoch`, shown or parked in a tab.
+    pub fn pr_by_epoch(&mut self, epoch: u64) -> Option<&mut PrView> {
+        if self.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
+            return self.pr.as_mut();
+        }
+        self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.epoch == epoch)
+    }
+
+    /// The view of the PR at `url`, shown or parked in a tab.
+    fn pr_by_url(&mut self, url: &str) -> Option<&mut PrView> {
+        if self.pr.as_ref().is_some_and(|p| p.url == url) {
+            return self.pr.as_mut();
+        }
+        self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.url == url)
+    }
+
+    fn load_pr(&mut self, url: String) {
         let epoch = self.next_epoch;
         self.next_epoch += 1;
         let mut diff = DiffState::new(Vec::new());
@@ -760,7 +929,7 @@ impl State {
                 }
             }
             let mut changed = false;
-            if let Some(pr) = s.pr.as_mut().filter(|p| p.url == u2) {
+            if let Some(pr) = s.pr_by_url(&u2) {
                 if landed.idle && pr.stale & (1 << T::IDX) != 0 {
                     pr.stale &= !(1 << T::IDX);
                     changed = true;
@@ -770,7 +939,7 @@ impl State {
                     changed = true;
                 }
             }
-            if changed && T::IDX == <Arc<PrCore>>::IDX {
+            if changed && T::IDX == <Arc<PrCore>>::IDX && s.pr.as_ref().is_some_and(|p| p.url == u2) {
                 s.fill_heads();
             }
             s.pump_prefetch();
@@ -837,6 +1006,13 @@ impl State {
         }
     }
 
+    fn saved_tabs(&self) -> cache::SavedTabs {
+        cache::SavedTabs {
+            tabs: self.tabs.iter().map(|t| cache::SavedTab { url: t.url.clone(), preview: t.preview }).collect(),
+            active: self.pr.as_ref().map(|p| p.url.clone()),
+        }
+    }
+
     /// Writes the PR list and recently opened PRs to disk a moment from now (coalesced), off the UI thread.
     pub fn persist_soon(&mut self) {
         if self.persist_scheduled {
@@ -849,9 +1025,13 @@ impl State {
                 s.persist_scheduled = false;
                 s.persist_generation += 1;
                 let snap = cache::Snapshot { generation: s.persist_generation, list: s.prs.ready().cloned(), prs: s.cache.snapshot() };
+                let tabs = s.saved_tabs();
                 let _ = rune::task::spawn("persist", move || {
                     if let Err(e) = cache::save(&crate::sidecar::data_dir(), snap) {
                         eprintln!("better-review: could not save the PR cache: {e}");
+                    }
+                    if let Err(e) = cache::save_tabs(&crate::sidecar::data_dir(), &tabs) {
+                        eprintln!("better-review: could not save the open tabs: {e}");
                     }
                 });
                 false
@@ -931,7 +1111,7 @@ impl State {
                     }
                 },
                 move |s, r, _| {
-                    let Some(pr) = s.pr.as_mut().filter(|p| p.epoch == epoch) else { return false };
+                    let Some(pr) = s.pr_by_epoch(epoch) else { return false };
                     pr.heads_inflight = pr.heads_inflight.saturating_sub(1);
                     if let Ok(v) = r
                         && v.get("headSha").and_then(Value::as_str) == Some(sha.as_str())
@@ -941,6 +1121,10 @@ impl State {
                         pr.heads.insert(path, Arc::from(text));
                     }
                     let before = pr.diff.files().iter().filter(|f| f.expandable()).count();
+                    // A background tab carries on when it is shown again.
+                    if s.pr.as_ref().is_none_or(|p| p.epoch != epoch) {
+                        return false;
+                    }
                     s.fill_heads();
                     s.pr.as_ref().is_some_and(|p| p.diff.files().iter().filter(|f| f.expandable()).count() != before)
                 },
@@ -1126,17 +1310,23 @@ impl State {
                     let render = ChatRender::from_snapshot(&snap);
                     let sid = snap.session_id.clone();
                     h1.update_if(move |s, _| {
-                        let current = s.pr.as_ref().is_some_and(|pr| pr.epoch == epoch && pr.chat.session_id.as_deref() == Some(sid.as_str()));
-                        if !current {
+                        // The stream runs on while its tab is in the background.
+                        let shown = s.pr.as_ref().is_some_and(|p| p.epoch == epoch);
+                        let Some(pr) = s.pr_by_epoch(epoch).filter(|pr| pr.chat.session_id.as_deref() == Some(sid.as_str())) else {
                             return false;
-                        }
-                        let was_running = s.pr.as_ref().and_then(|pr| pr.chat.render.as_ref()).is_some_and(|r| r.running);
-                        crate::desktop::chat_settled(s, was_running, &render);
+                        };
+                        let was_running = pr.chat.render.as_ref().is_some_and(|r| r.running);
+                        let url = pr.url.clone();
+                        let title = pr.core.ready().map(|c| format!("{}#{}", c.info.repo, c.info.number())).unwrap_or_else(|| url.clone());
+                        crate::desktop::chat_settled(s, was_running, &render, &url, &title, shown);
                         // A review started or ended in the chat: update the PR list's badge.
-                        if was_running != render.running && let Some(url) = s.pr.as_ref().map(|p| p.url.clone()) {
-                            crate::desktop::load_ai_statuses(s, vec![url], true);
+                        if was_running != render.running {
+                            crate::desktop::load_ai_statuses(s, vec![url.clone()], true);
+                            if was_running && !shown && let Some(t) = s.tabs.iter_mut().find(|t| t.url == url) {
+                                t.unread = true;
+                            }
                         }
-                        let pr = s.pr.as_mut().unwrap();
+                        let Some(pr) = s.pr_by_epoch(epoch) else { return false };
                         let users = render.messages.iter().filter(|m| m.user).count();
                         if pr.chat.sending.as_ref().is_some_and(|(_, before)| users > *before) {
                             pr.chat.sending = None;
@@ -1148,12 +1338,12 @@ impl State {
                     });
                 },
                 move |status| {
-                    h2.update_if(move |s, _| match s.pr.as_mut() {
-                        Some(pr) if pr.epoch == epoch => {
+                    h2.update_if(move |s, _| match s.pr_by_epoch(epoch) {
+                        Some(pr) => {
                             pr.chat.status = status;
                             true
                         }
-                        _ => false,
+                        None => false,
                     });
                 },
             );
@@ -1194,6 +1384,7 @@ impl State {
     }
 
     pub fn send_chat(&mut self, body: String) {
+        self.keep_tab();
         let model = self.model_intent();
         let Some(pr) = self.pr.as_mut() else { return };
         let body = body.trim().to_owned();
@@ -1234,6 +1425,7 @@ impl State {
     /// Fetches the PR's new commits into this review session; the server then continues the
     /// review in the same conversation (rechecking earlier findings).
     pub fn pull_latest(&mut self) {
+        self.keep_tab();
         let Some(pr) = self.pr.as_mut() else { return };
         let Some(session) = pr.chat.session_id.clone() else { return };
         if pr.chat.pulling || pr.scope.is_some() {
@@ -1415,6 +1607,7 @@ impl State {
     /// Like `github_write_with`, with the caller's operation id (the server tags comments it
     /// posts with `<!-- better-review:op:{id} -->`).
     pub fn github_write_op(&mut self, op: String, action: Value, done: impl FnOnce(&mut PrView, Result<(), String>) + Send + 'static) {
+        self.keep_tab();
         let Some(actor) = self.actor.clone() else {
             // Not known yet (the server may still be resolving it): ask now, then write.
             self.bg(
@@ -1743,6 +1936,7 @@ impl State {
 
     /// Opens the inline "Ask AI" box under the selected lines.
     pub fn ask_inline(&mut self) {
+        self.keep_tab();
         let Some(pr) = self.pr.as_mut() else { return };
         let Some(sel) = pr.selection else { return };
         let path = pr.diff.files().get(sel.file).map(|f| f.path().to_owned()).unwrap_or_default();
@@ -2174,7 +2368,7 @@ pub fn flash(pr: &mut PrView, msg: &str) {
     let _ = rune::task::spawn_after("flash", std::time::Duration::from_secs(3), move || {
         if let Some(h) = HANDLE.get() {
             h.update(move |s, _| {
-                if let Some(p) = s.pr.as_mut().filter(|p| p.epoch == epoch && p.notice.as_ref().is_some_and(|n| n.0 && n.1 == msg)) {
+                if let Some(p) = s.pr_by_epoch(epoch).filter(|p| p.notice.as_ref().is_some_and(|n| n.0 && n.1 == msg)) {
                     p.notice = None;
                 }
             });

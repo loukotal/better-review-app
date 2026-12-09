@@ -582,6 +582,7 @@ pub fn jump_to(s: &mut State, path: &str, line: u32, tx: &mut Tx) {
 }
 
 pub fn open_composer(s: &mut State, range: LineRange, body: String, tx: &mut Tx) {
+    s.keep_tab();
     let Some(p) = s.pr.as_mut() else { return };
     let Some(path) = p.diff.files().get(range.file).map(|f| f.path().to_owned()) else { return };
     let mut edit = TextEdit::new(body.clone());
