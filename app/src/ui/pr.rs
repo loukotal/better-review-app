@@ -152,7 +152,8 @@ fn header(s: &State, k: &'static Kit) -> El {
         Button::new("Approve").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(toggle_approve).build(k)
     };
     let can_stage = p.detail.ready().and_then(|d| d.stage_capabilities.get()).is_some_and(|c| c.can_set_draft);
-    if draft && state == "OPEN" && can_stage {
+    // Only the author marks their own PR ready (a maintainer could, but it isn't a reviewer's call).
+    if mine && draft && state == "OPEN" && can_stage {
         line1 = line1.child(Button::new("Ready for review").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(|s: &mut State| s.set_draft(false)).build(k).key("ready"));
     }
     // GitHub doesn't let authors approve their own pull requests; they still see "Approved".
