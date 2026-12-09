@@ -939,7 +939,8 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
     let id = ai.id.clone();
     let id2 = ai.id.clone();
     let line = ai.line;
-    let msg = ai.message.clone();
+    // The posted comment says where it points, so it still reads right once the code moves.
+    let msg = format!("`{}:{}`\n\n{}", ai.file, ai.line, ai.message.trim());
     card(k)
         .key(format!("ai-{}", ai.id))
         .border(1.0, tone)
