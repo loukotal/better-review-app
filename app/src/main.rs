@@ -3,6 +3,7 @@
 mod api;
 mod cache;
 mod desktop;
+mod expand;
 mod images;
 mod prompts;
 mod settings;

@@ -292,6 +292,10 @@ pub struct PrView {
     pub merge_busy: bool,
     pub open_select: Option<&'static str>,
     pub client_id: String,
+    /// Each changed file's text at the head commit, by path, so unchanged lines can expand.
+    pub heads: HashMap<String, Arc<str>>,
+    heads_asked: std::collections::HashSet<String>,
+    heads_inflight: usize,
 }
 
 pub struct State {
@@ -663,6 +667,9 @@ impl State {
             merge_busy: false,
             open_select: None,
             client_id: uuid(),
+            heads: HashMap::new(),
+            heads_asked: Default::default(),
+            heads_inflight: 0,
         };
         // Show what was cached at once (only successes are cached); the fetches below replace it.
         self.cache.opened(&url);
@@ -695,6 +702,7 @@ impl State {
         self.persist_soon();
         self.start_session();
         self.heartbeat_loop();
+        self.fill_heads();
     }
 
     pub fn refresh_extras(&mut self) {
@@ -756,6 +764,9 @@ impl State {
                     apply(pr, r, tx);
                     changed = true;
                 }
+            }
+            if changed && T::IDX == <Arc<PrCore>>::IDX {
+                s.fill_heads();
             }
             s.pump_prefetch();
             changed
@@ -870,6 +881,68 @@ impl State {
         });
     }
 
+    /// Fetches the head text of the files shown (a few at a time), then lets their unchanged
+    /// lines expand all at once, so the diff is rebuilt one time.
+    pub fn fill_heads(&mut self) {
+        const AT_ONCE: usize = 4;
+        const MOST: usize = 150;
+        let Some(pr) = self.pr.as_mut() else { return };
+        if !pr.shows_head() {
+            return;
+        }
+        let Some(sha) = pr.head_sha() else { return };
+        let todo: Vec<(String, Option<String>)> = pr
+            .diff
+            .files()
+            .iter()
+            .filter(|f| crate::expand::wants_text(f) && !should_collapse(f) && !pr.heads.contains_key(f.path()) && !pr.heads_asked.contains(f.path()))
+            .take(AT_ONCE.saturating_sub(pr.heads_inflight))
+            .take(MOST.saturating_sub(pr.heads_asked.len()))
+            .map(|f| (f.path().to_owned(), f.old_path.clone().filter(|o| o != f.path())))
+            .collect();
+        if todo.is_empty() {
+            if pr.heads_inflight == 0 {
+                pr.use_heads();
+            }
+            return;
+        }
+        let (epoch, url) = (pr.epoch, pr.url.clone());
+        for (path, _) in &todo {
+            pr.heads_asked.insert(path.clone());
+            pr.heads_inflight += 1;
+        }
+        for (path, prev) in todo {
+            let (url, sha) = (url.clone(), sha.clone());
+            self.bg(
+                "pr.fileContent",
+                {
+                    let path = path.clone();
+                    move |api| {
+                        let mut input = json!({ "url": url, "path": path });
+                        if let Some(prev) = prev {
+                            input["prevPath"] = json!(prev);
+                        }
+                        api.query::<Value>("pr.fileContent", input)
+                    }
+                },
+                move |s, r, _| {
+                    let Some(pr) = s.pr.as_mut().filter(|p| p.epoch == epoch) else { return false };
+                    pr.heads_inflight = pr.heads_inflight.saturating_sub(1);
+                    if let Ok(v) = r
+                        && v.get("headSha").and_then(Value::as_str) == Some(sha.as_str())
+                        && pr.head_sha().as_deref() == Some(sha.as_str())
+                        && let Some(text) = v.get("newContent").and_then(Value::as_str)
+                    {
+                        pr.heads.insert(path, Arc::from(text));
+                    }
+                    let before = pr.diff.files().iter().filter(|f| f.expandable()).count();
+                    s.fill_heads();
+                    s.pr.as_ref().is_some_and(|p| p.diff.files().iter().filter(|f| f.expandable()).count() != before)
+                },
+            );
+        }
+    }
+
     pub fn set_scope(&mut self, scope: Option<String>) {
         let Some(pr) = self.pr.as_mut() else { return };
         if pr.scope == scope {
@@ -894,6 +967,7 @@ impl State {
                 if let Some(diff) = pr.core.ready().map(|c| c.diff.clone()) {
                     pr.set_files(parse(&diff));
                 }
+                self.fill_heads();
             }
             Some(sha) => {
                 if let Some(diff) = pr.commit_diffs.get(&sha) {
@@ -1796,6 +1870,10 @@ impl PrView {
             self.notice = Some((false, "This pull request changed while you were writing a comment. Send or cancel it, then press Refresh (⌘R) to load the latest changes.".into()));
             return;
         }
+        if shown.is_some_and(|c| c.head_sha != core.head_sha) {
+            self.heads.clear();
+            self.heads_asked.clear();
+        }
         if changed && self.scope.is_none() && self.mode == ViewMode::Original {
             self.set_files(parse(&core.diff));
         }
@@ -1858,7 +1936,14 @@ impl PrView {
     }
 
     pub fn set_files(&mut self, files: Vec<FileDiff>) {
-        let files = order_files(files);
+        let mut files = order_files(files);
+        if self.shows_head() {
+            for f in files.iter_mut() {
+                if let Some(whole) = self.heads.get(f.path()).and_then(|t| crate::expand::with_head_text(f, t)) {
+                    *f = whole;
+                }
+            }
+        }
         self.file_count = files.len();
         let entries: Vec<(String, Change)> = files
             .iter()
@@ -1882,6 +1967,45 @@ impl PrView {
         }
         self.selection = None;
         self.composer = None;
+        self.sync_annotations();
+    }
+
+    /// Whether the diff shown is the PR's own (head against base), which the head texts fit.
+    fn shows_head(&self) -> bool {
+        self.scope.is_none() && self.mode == ViewMode::Original
+    }
+
+    /// Puts the fetched head texts behind the files shown, keeping what is collapsed and
+    /// selected, so their unchanged lines can expand.
+    fn use_heads(&mut self) {
+        if !self.shows_head() {
+            return;
+        }
+        let mut upgraded = false;
+        let files: Vec<FileDiff> = self
+            .diff
+            .files()
+            .iter()
+            .map(|f| match self.heads.get(f.path()).and_then(|t| crate::expand::with_head_text(f, t)) {
+                Some(whole) => {
+                    upgraded = true;
+                    whole
+                }
+                None => f.clone(),
+            })
+            .collect();
+        if !upgraded {
+            return;
+        }
+        let collapsed: Vec<bool> = (0..files.len()).map(|i| self.diff.collapsed(i)).collect();
+        let selection = self.diff.selection();
+        self.diff.set_files(files);
+        for (i, c) in collapsed.into_iter().enumerate() {
+            if c {
+                self.diff.set_collapsed(i, true);
+            }
+        }
+        self.diff.set_selection(selection);
         self.sync_annotations();
     }
 
