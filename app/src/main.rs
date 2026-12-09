@@ -4,6 +4,7 @@ mod api;
 mod cache;
 mod desktop;
 mod expand;
+mod find;
 mod images;
 mod prompts;
 mod settings;

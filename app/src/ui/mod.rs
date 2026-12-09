@@ -570,6 +570,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // ⌘F finds in the diff; ⌘G / ⇧⌘G go to the next / previous match.
+    if ev.is_command('f') && !ev.mods.shift && s.page == Page::Pr && s.pr.is_some() {
+        pr::open_find(s);
+        return true;
+    }
+    if ev.is_command('g') && s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.find.is_some()) {
+        pr::step_find(s, !ev.mods.shift, tx);
+        return true;
+    }
     if ev.is_command('c') && ev.mods.shift && s.page == Page::Pr {
         pr::toggle_comments(s);
         return true;

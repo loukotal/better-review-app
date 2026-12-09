@@ -272,6 +272,9 @@ fn changes(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
             }
         })
         .build(s, k);
+    if p.find.is_some() && p.mode == ViewMode::Original {
+        content = content.child(find_bar(s, k));
+    }
     content = content.child(diff.grow(1.0).min_h(0.0));
     let mut body = row().w_full().grow(1.0).min_h(0.0);
     if p.show_tree {
@@ -388,6 +391,77 @@ fn changes_toolbar(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// Shows or hides GitHub review threads in the diff, and keeps the choice for later PRs.
+// ---------------------------------------------------------------------------------------------
+// Find in the diff (⌘F)
+// ---------------------------------------------------------------------------------------------
+
+fn find_bar(s: &State, k: &'static Kit) -> El {
+    let Some(f) = pr(s).find.as_ref() else { return rune::el() };
+    let total = f.matches.len();
+    let mut bar = rune_kit::FindBar::new(&f.edit)
+        .appearance(rune_kit::FindBarAppearance::Inline)
+        .placeholder("Find in changes")
+        .input_key("diff-find-input")
+        .matches(f.active, total)
+        .on_edit(|s: &mut State| &mut s.pr.as_mut().and_then(|p| p.find.as_mut()).expect("find open").edit)
+        .on_change(|s: &mut State, tx: &mut Tx| {
+            if let Some(p) = s.pr.as_mut() {
+                p.refind();
+            }
+            step_find(s, true, tx);
+        })
+        .on_step(step_find)
+        .on_close(|s: &mut State, _: &mut Tx| close_find(s));
+    if total >= crate::find::MOST {
+        bar = bar.status_text(format!("{}+ matches", crate::find::MOST));
+    }
+    bar.build(k).key("diff-find")
+}
+
+/// Opens the find bar (or selects its query again when open) on the Changes tab.
+pub fn open_find(s: &mut State) {
+    let Some(p) = s.pr.as_mut() else { return };
+    p.tab = PrTab::Changes;
+    if p.mode != ViewMode::Original {
+        return;
+    }
+    let f = p.find.get_or_insert_with(Default::default);
+    f.edit.focused = true;
+    let len = f.edit.text.len();
+    f.edit.set_selection(0, len);
+    if f.matches.is_empty() {
+        p.refind();
+    }
+}
+
+pub fn close_find(s: &mut State) {
+    let Some(p) = s.pr.as_mut() else { return };
+    if p.find.take().is_some() {
+        p.diff.set_selection(p.selection);
+    }
+}
+
+/// Goes to the next (or previous) match, wrapping, and marks its line.
+pub fn step_find(s: &mut State, forward: bool, tx: &mut Tx) {
+    let Some(p) = s.pr.as_mut() else { return };
+    let Some(f) = p.find.as_mut() else { return };
+    let n = f.matches.len();
+    if n == 0 {
+        f.active = None;
+        p.diff.set_selection(p.selection);
+        return;
+    }
+    let i = match f.active {
+        None => 0,
+        Some(i) if forward => (i + 1) % n,
+        Some(i) => (i + n - 1) % n,
+    };
+    f.active = Some(i);
+    let (file, at) = f.matches[i];
+    p.diff.scroll_to_line(file, at, tx);
+    p.diff.set_selection(Some(LineRange::line(file, at)));
+}
+
 pub fn toggle_comments(s: &mut State) {
     let Some(p) = s.pr.as_mut() else { return };
     p.show_comments = !p.show_comments;

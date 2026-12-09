@@ -296,6 +296,8 @@ pub struct PrView {
     pub heads: HashMap<String, Arc<str>>,
     heads_asked: std::collections::HashSet<String>,
     heads_inflight: usize,
+    /// The find bar (⌘F) over the diff, when open.
+    pub find: Option<crate::find::Find>,
 }
 
 pub struct State {
@@ -670,6 +672,7 @@ impl State {
             heads: HashMap::new(),
             heads_asked: Default::default(),
             heads_inflight: 0,
+            find: None,
         };
         // Show what was cached at once (only successes are cached); the fetches below replace it.
         self.cache.opened(&url);
@@ -1968,6 +1971,15 @@ impl PrView {
         self.selection = None;
         self.composer = None;
         self.sync_annotations();
+        self.refind();
+    }
+
+    /// Searches the files shown again for the find bar's query.
+    pub fn refind(&mut self) {
+        if let Some(f) = self.find.as_mut() {
+            f.matches = crate::find::search(self.diff.files(), &f.edit.text);
+            f.active = None;
+        }
     }
 
     /// Whether the diff shown is the PR's own (head against base), which the head texts fit.
@@ -2007,6 +2019,7 @@ impl PrView {
         }
         self.diff.set_selection(selection);
         self.sync_annotations();
+        self.refind();
     }
 
     pub fn apply_order(&mut self, order: &[String]) {
