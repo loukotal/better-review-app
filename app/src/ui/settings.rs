@@ -87,6 +87,31 @@ fn desktop(s: &State, k: &'static Kit) -> El {
         }).build(k).key("test-notify")))
 }
 
+fn zoom_prefs(s: &State, k: &'static Kit) -> El {
+    let c = &k.c;
+    let z = s.settings.zoom();
+    let step = |name: &'static str, dir: i32| {
+        Button::new(name).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| s.settings.step_zoom(dir)).build(k).key(format!("zoom-{dir}"))
+    };
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(label("Zoom", k.ty.body_medium, c.text_strong))
+        .child(
+            row()
+                .key("zoom")
+                .w_full()
+                .gap(8.0)
+                .py(6.0)
+                .items_center()
+                .child(col().grow(1.0).gap(2.0).child(label("Size of everything in the window", k.ty.ui_medium, c.text_base)).child(label("⌘= / ⌘- to zoom in and out, ⌘0 for 100%", k.ty.small, c.text_faint)))
+                .child(step("−", -1))
+                .child(row().w(52.0).justify_center().child(label(format!("{:.0}%", z * 100.0), k.ty.ui_medium, c.text_base)))
+                .child(step("+", 1))
+                .child(Button::new("Reset").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.settings.step_zoom(0)).build(k).key("zoom-reset")),
+        )
+}
+
 fn diff_prefs(s: &State, k: &'static Kit) -> El {
     let c = &k.c;
     let split = s.settings.diff_layout.as_deref() == Some("split");
@@ -311,6 +336,8 @@ pub fn view(s: &State, k: &'static Kit) -> El {
         .padding(24.0)
         .child(themes(s, k))
         .child(code_themes(s, k))
+        .child(rune_kit::Divider::horizontal().build(k))
+        .child(zoom_prefs(s, k))
         .child(rune_kit::Divider::horizontal().build(k))
         .child(diff_prefs(s, k))
         .child(rune_kit::Divider::horizontal().build(k))

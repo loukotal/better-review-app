@@ -119,6 +119,7 @@ pub fn spacer() -> El {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(s.settings.zoom());
     let k = kit(s, cx);
     set_syntax(s, k);
     set_files(s);
@@ -641,6 +642,19 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             open_settings(s);
         }
+        return true;
+    }
+    // ⌘= / ⌘- zoom the whole window in / out, ⌘0 back to 100%, as in a browser.
+    if ev.is_command('=') || ev.is_command('+') {
+        s.settings.step_zoom(1);
+        return true;
+    }
+    if ev.is_command('-') || ev.is_command('_') {
+        s.settings.step_zoom(-1);
+        return true;
+    }
+    if ev.is_command('0') && !ev.mods.shift {
+        s.settings.step_zoom(0);
         return true;
     }
     // ⌘W closes the PR's tab; ⌃Tab / ⌃⇧Tab go to the next / previous tab.

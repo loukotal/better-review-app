@@ -32,7 +32,12 @@ pub struct Settings {
     pub hide_diff_comments: bool,
     /// Don't look for new versions on GitHub in the background.
     pub no_update_check: bool,
+    /// Page zoom for the whole window (⌘= / ⌘- / ⌘0); `None` is 100%.
+    pub zoom: Option<f32>,
 }
+
+/// The zoom levels ⌘= / ⌘- step through, as a browser's.
+pub const ZOOMS: &[f32] = &[0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -54,6 +59,22 @@ pub const DEFAULT_QUICK_OPEN: &str = "alt+shift+r";
 impl Settings {
     pub fn diff_mode(&self) -> rune_kit::diff::DiffMode {
         if self.diff_layout.as_deref() == Some("split") { rune_kit::diff::DiffMode::Split } else { rune_kit::diff::DiffMode::Unified }
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom.filter(|z| z.is_finite()).map(|z| z.clamp(ZOOMS[0], ZOOMS[ZOOMS.len() - 1])).unwrap_or(1.0)
+    }
+
+    /// Steps the zoom one level in (`dir > 0`) or out, or back to 100% for `dir == 0`, and saves.
+    pub fn step_zoom(&mut self, dir: i32) {
+        let z = self.zoom();
+        let next = match dir {
+            0 => 1.0,
+            d if d > 0 => ZOOMS.iter().copied().find(|v| *v > z + 0.001).unwrap_or(z),
+            _ => ZOOMS.iter().rev().copied().find(|v| *v < z - 0.001).unwrap_or(z),
+        };
+        self.zoom = ((next - 1.0).abs() > 0.001).then_some(next);
+        self.save();
     }
 
     pub fn quick_open_shortcut(&self) -> &str {
