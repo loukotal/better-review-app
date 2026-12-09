@@ -452,15 +452,19 @@ fn pr_row(s: &State, k: &'static Kit, p: &SearchedPr) -> El {
     title = title.child(label(p.title.clone(), k.ty.ui_medium, if selected { c.text_strong } else { c.text_base }).truncate().grow(1.0));
     match s.desktop.prereview.get(&p.url) {
         Some(crate::desktop::PreReview::Running) => title = title.child(Badge::new("AI …").variant(BadgeVariant::Subtle).build(k).help("AI review running")),
-        Some(crate::desktop::PreReview::Done { findings }) => {
-            let help = match findings {
-                1 => "AI review finished: 1 finding".to_string(),
-                n => format!("AI review finished: {n} findings"),
+        Some(crate::desktop::PreReview::Done { findings, head }) => {
+            let n = match findings {
+                1 => "1 finding".to_string(),
+                n => format!("{n} findings"),
             };
-            title = title.child(Badge::new(format!("AI {findings}")).variant(BadgeVariant::Accent).build(k).help(help))
+            if head.as_deref().is_some_and(|h| !p.head_ref_oid.is_empty() && h != p.head_ref_oid) {
+                title = title.child(start_ai_button(k, &p.url, &format!("AI {findings} ↻"), format!("AI reviewed an older commit ({n}). Click to review the latest"), true));
+            } else {
+                title = title.child(Badge::new(format!("✓ AI {findings}")).variant(BadgeVariant::Accent).build(k).help(format!("AI reviewed: {n}")));
+            }
         }
-        Some(crate::desktop::PreReview::Failed(e)) => title = title.child(start_ai_button(k, &p.url, "AI ↻", format!("AI review failed: {e}. Click to retry"))),
-        None => title = title.child(start_ai_button(k, &p.url, "AI ▸", "Start an AI review in the background".to_string())),
+        Some(crate::desktop::PreReview::Failed(e)) => title = title.child(start_ai_button(k, &p.url, "AI ↻", format!("AI review failed: {e}. Click to retry"), false)),
+        None => title = title.child(start_ai_button(k, &p.url, "AI ▸", "Not reviewed by AI yet. Click to start a review in the background".to_string(), false)),
     }
     col()
         .key(format!("pr-{}", p.url))
@@ -494,13 +498,13 @@ fn pr_row(s: &State, k: &'static Kit, p: &SearchedPr) -> El {
 }
 
 /// The PR row's "start AI review" button.
-fn start_ai_button(k: &'static Kit, url: &str, text: &str, help: String) -> El {
+fn start_ai_button(k: &'static Kit, url: &str, text: &str, help: String, again: bool) -> El {
     let key = format!("start-ai-{}", url_key(url));
     let url = url.to_owned();
     Button::new(text)
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut State| crate::desktop::start_review_from_list(s, url.clone()))
+        .on_press(move |s: &mut State| crate::desktop::start_review_from_list(s, url.clone(), again))
         .build(k)
         .key(key)
         .help(help)

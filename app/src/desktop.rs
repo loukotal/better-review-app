@@ -31,7 +31,8 @@ const MAX_PREREVIEWS: usize = 2;
 
 pub enum PreReview {
     Running,
-    Done { findings: usize },
+    /// `head`: the commit it reviewed, when known (an older one means new commits since).
+    Done { findings: usize, head: Option<String> },
     Failed(String),
 }
 
@@ -43,6 +44,8 @@ pub struct Desktop {
     ticks: u64,
     pub unread: u64,
     pub prereview: HashMap<String, PreReview>,
+    /// A 30 s check on running reviews is scheduled.
+    polling: bool,
     /// Bumped whenever something the sidebar shows changes (pre-review badges).
     pub version: u64,
     pub quick_query: TextEdit,
@@ -61,6 +64,7 @@ impl Default for Desktop {
             ticks: 0,
             unread: 0,
             prereview: HashMap::new(),
+            polling: false,
             version: 0,
             quick_query: TextEdit::new(""),
             quick_picked: 0,
@@ -174,7 +178,7 @@ pub fn refresh_tray(s: &State) {
             title.push('…');
         }
         let ai = match s.desktop.prereview.get(&p.url) {
-            Some(PreReview::Done { findings }) => format!("  · AI {findings}"),
+            Some(PreReview::Done { findings, .. }) => format!("  · AI {findings}"),
             Some(PreReview::Running) => "  · AI …".into(),
             _ => String::new(),
         };
@@ -295,6 +299,8 @@ fn on_watch(
             }
         }
         let new_requests = new_review_requests(&mut s.desktop.requested, &list.prs, seeded);
+        let urls: Vec<String> = list.prs.iter().map(|p| p.url.clone()).collect();
+        load_ai_statuses(s, urls, false);
         s.prs = Load::Ready(list.prs);
         s.prs_version += 1;
         s.persist_soon();
@@ -375,8 +381,14 @@ pub fn start_prereview(s: &mut State, url: String) {
 
 /// Starts an AI review from the PR list (no concurrency cap; retries a failed one). It runs in
 /// the background like a pre-review; the findings are waiting in the diff when you open the PR.
-pub fn start_review_from_list(s: &mut State, url: String) {
-    if matches!(s.desktop.prereview.get(&url), Some(PreReview::Running | PreReview::Done { .. })) {
+/// `again` reviews a PR whose review is of an older commit.
+pub fn start_review_from_list(s: &mut State, url: String, again: bool) {
+    let busy = match s.desktop.prereview.get(&url) {
+        Some(PreReview::Running) => true,
+        Some(PreReview::Done { .. }) => !again,
+        _ => false,
+    };
+    if busy {
         return;
     }
     s.desktop.prereview.remove(&url);
@@ -408,11 +420,69 @@ fn begin_ai_review(s: &mut State, url: String) {
     });
 }
 
+/// Learns from the server which PRs already have an AI review (started from the list, the
+/// chat, or an earlier run of the app), so the list shows them. `force` asks again about PRs
+/// already known. Nothing is notified: these aren't news.
+pub fn load_ai_statuses(s: &mut State, urls: Vec<String>, force: bool) {
+    let urls: Vec<String> = urls.into_iter().filter(|u| force || !s.desktop.prereview.contains_key(u)).take(200).collect();
+    if urls.is_empty() || s.api.is_none() {
+        return;
+    }
+    s.bg(
+        "ai-statuses",
+        move |api| {
+            let statuses = api.query::<HashMap<String, AutomaticStatus>>("prReview.automaticStatuses", json!({ "prUrls": urls })).unwrap_or_default();
+            let found: Vec<(String, AutomaticStatus)> = statuses.into_iter().filter(|(_, st)| matches!(st.state.as_str(), "completed" | "running" | "starting")).collect();
+            // Count each finished review's findings; the snapshots are local, read a few at once.
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = found
+                    .chunks(found.len().div_ceil(6).max(1))
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|(url, st)| {
+                                    let next = if st.state == "completed" {
+                                        let findings = st.session_id.as_deref().and_then(|sid| api.review_snapshot(sid).ok()).map(|snap| ChatRender::from_snapshot(&snap).annotations.len());
+                                        PreReview::Done { findings: findings.unwrap_or(0), head: st.head_sha.clone() }
+                                    } else {
+                                        PreReview::Running
+                                    };
+                                    (url.clone(), next)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect::<Vec<_>>()
+            })
+        },
+        move |s, results, _| {
+            for (url, next) in results {
+                if force || !s.desktop.prereview.contains_key(&url) {
+                    s.desktop.prereview.insert(url, next);
+                }
+            }
+            s.desktop.version += 1;
+            if s.desktop.prereview.values().any(|p| matches!(p, PreReview::Running)) {
+                schedule_prereview_poll(s);
+            }
+            refresh_tray(s);
+            true
+        },
+    );
+}
+
 /// While pre-reviews run, check on them every 30 s rather than waiting for the watcher.
-fn schedule_prereview_poll(s: &State) {
+fn schedule_prereview_poll(s: &mut State) {
+    if s.desktop.polling {
+        return;
+    }
+    s.desktop.polling = true;
     let h = s.handle.clone();
     let _ = rune::task::spawn_after("prereview-poll", Duration::from_secs(30), move || {
         h.update_if(|s, _| {
+            s.desktop.polling = false;
             if s.desktop.prereview.values().any(|p| matches!(p, PreReview::Running)) {
                 poll_prereviews(s);
             }
@@ -445,11 +515,11 @@ fn poll_prereviews(s: &mut State) {
         |s, results, _| {
             for (url, st, findings) in results {
                 let next = match st.state.as_str() {
-                    "completed" => PreReview::Done { findings: findings.unwrap_or(0) },
+                    "completed" => PreReview::Done { findings: findings.unwrap_or(0), head: st.head_sha.clone() },
                     "failed" => PreReview::Failed(st.error.unwrap_or_else(|| "failed".into())),
                     _ => continue,
                 };
-                if let PreReview::Done { findings } = &next {
+                if let PreReview::Done { findings, .. } = &next {
                     if s.settings.notify.ai_reviews {
                         let title = match &s.prs {
                             Load::Ready(prs) => prs.iter().find(|p| p.url == url).map(|p| format!("{} #{} · {}", p.repository.name, p.number, p.title)),

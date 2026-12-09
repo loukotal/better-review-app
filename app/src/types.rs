@@ -397,6 +397,8 @@ pub struct SessionPayload {
 pub struct AutomaticStatus {
     pub state: String,
     pub session_id: Option<String>,
+    /// The commit the review's session is for.
+    pub head_sha: Option<String>,
     pub error: Option<String>,
 }
 

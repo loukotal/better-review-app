@@ -555,8 +555,10 @@ impl State {
                                 p.ci_status = old.iter().find(|o| o.url == p.url).and_then(|o| o.ci_status.clone());
                             }
                         }
+                        let all: Vec<String> = list.prs.iter().map(|p| p.url.clone()).collect();
                         s.prs = Load::Ready(list.prs);
                         s.prs_version += 1;
+                        crate::desktop::load_ai_statuses(s, all, false);
                         if !urls.is_empty() {
                             s.load_ci(urls);
                         }
@@ -1130,6 +1132,10 @@ impl State {
                         }
                         let was_running = s.pr.as_ref().and_then(|pr| pr.chat.render.as_ref()).is_some_and(|r| r.running);
                         crate::desktop::chat_settled(s, was_running, &render);
+                        // A review started or ended in the chat: update the PR list's badge.
+                        if was_running != render.running && let Some(url) = s.pr.as_ref().map(|p| p.url.clone()) {
+                            crate::desktop::load_ai_statuses(s, vec![url], true);
+                        }
                         let pr = s.pr.as_mut().unwrap();
                         let users = render.messages.iter().filter(|m| m.user).count();
                         if pr.chat.sending.as_ref().is_some_and(|(_, before)| users > *before) {
