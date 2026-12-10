@@ -46,6 +46,8 @@ fn main() {
     let mut app = App::new(spec)
         .chrome(chrome)
         .modifier_keys()
+        // Window-wide shortcuts (⌘I, ⌘B, ⌘W, zoom, tabs) even while a text box has focus.
+        .on_key_capture(ui::on_key_capture)
         // Closing the window leaves the app in the menu bar; the Dock icon or tray reopens it.
         .keep_running()
         .global_shortcut(quick_shortcut, desktop::show_quick);

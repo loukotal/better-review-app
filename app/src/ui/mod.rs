@@ -625,6 +625,20 @@ pub fn close_inline(s: &mut State) -> bool {
     true
 }
 
+/// The shortcuts that work for the whole window, run before a focused text box sees the key:
+/// the chat input would otherwise take ⌘I as italic and ⌘B as bold, and swallow the rest.
+pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let window_wide = (ev.is_command('i') && !ev.mods.shift)
+        || (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt)
+        || (ev.is_command('w') && !ev.mods.shift)
+        || ev.is_command('=')
+        || ev.is_command('+')
+        || ev.is_command('-')
+        || (ev.is_command('0') && !ev.mods.shift)
+        || (ev.key == rune::Key::Tab && ev.mods.ctrl);
+    window_wide && on_key(s, ev, tx)
+}
+
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // ⌘B (and Rune's ⇧⌘B / ⌃S) shows or hides the PR list.
     if (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt) || rune_kit::shell::is_sidebar_toggle(ev) {
