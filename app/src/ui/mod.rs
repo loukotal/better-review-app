@@ -155,7 +155,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             Button::new(if s.inspector.is_open() { "Hide AI" } else { "AI Review" }).on_press(|s: &mut State| s.toggle_ai())
         };
-        toolbar = toolbar.trailing(ai.variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘I").build(k).key("toggle-ai"));
+        toolbar = toolbar.trailing(ai.variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘I").show_shortcut().build(k).key("toggle-ai"));
     }
     // The AI chat sits left of the PR (sidebar | chat | PR), in a resizable split.
     let chat_open = s.page == Page::Pr && s.pr.is_some() && !s.desktop.chat_popped && s.inspector.is_open();
@@ -183,7 +183,69 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .sidebar_toggle(SidebarToggle::new().in_header())
         .pane_motion(PaneMotion::new())
         .reduced_motion(cx.is_reduced_motion());
+    shortcuts_sheet(s, k, &mut layer);
     rune_kit::root(split.build(k), layer)
+}
+
+/// Every shortcut, grouped, for the ⌘/ sheet.
+fn shortcuts_sheet(s: &State, k: &'static Kit, layer: &mut Vec<El>) {
+    if !s.shortcuts_open {
+        return;
+    }
+    let c = &k.c;
+    let quick = crate::settings::shortcut_label(s.settings.quick_open_shortcut());
+    let groups: [(&str, Vec<(String, &str)>); 4] = [
+        ("Window", vec![
+            ("⌘K".into(), "Open a pull request"),
+            (quick, "Quick open from anywhere"),
+            ("⌘B".into(), "Show / hide the PR list"),
+            ("⌘I".into(), "Show / hide the AI chat"),
+            ("⌘R".into(), "Refresh"),
+            ("⌘,".into(), "Settings"),
+            ("⌘= / ⌘- / ⌘0".into(), "Zoom in / out / reset"),
+            ("⌘/".into(), "This list"),
+        ]),
+        ("Tabs", vec![
+            ("⇧⌘] / ⇧⌘[".into(), "Next / previous tab"),
+            ("⌘W".into(), "Close tab"),
+        ]),
+        ("Pull request", vec![
+            ("⌘1 / ⌘2".into(), "Overview / Changes"),
+            ("⌘E".into(), "Original / Reading view"),
+            ("⇧⌘E".into(), "Show / hide the file tree"),
+            ("⇧⌘C".into(), "Show / hide GitHub comments in the diff"),
+            ("⌘F".into(), "Find in the diff"),
+            ("⌘G / ⇧⌘G".into(), "Next / previous match"),
+            ("⌘↵ twice".into(), "Approve"),
+        ]),
+        ("Selected lines", vec![
+            ("C".into(), "Comment on them"),
+            ("A".into(), "Ask the AI about them"),
+            ("Esc".into(), "Close the inline box"),
+        ]),
+    ];
+    let mut body = col().w_full().gap(14.0).px(20.0).pb(20.0);
+    for (title, rows) in groups {
+        let mut g = col().w_full().gap(4.0).child(label(title, k.ty.small_medium, c.text_faint));
+        for (keys, what) in rows {
+            g = g.child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .items_center()
+                    .child(label(what, k.ty.ui, c.text_base).grow(1.0))
+                    .child(label(keys, k.ty.ui_medium, c.text_strong)),
+            );
+        }
+        body = body.child(g);
+    }
+    rune_kit::Dialog::new("shortcuts", "Keyboard shortcuts")
+        .open(true)
+        .width(500.0)
+        .fit()
+        .child(body)
+        .on_close(|s: &mut State| s.shortcuts_open = false)
+        .build(k, layer);
 }
 
 /// Octicons' `git-pull-request-16` (MIT), the mark on each PR tab.
@@ -635,11 +697,35 @@ pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || ev.is_command('+')
         || ev.is_command('-')
         || (ev.is_command('0') && !ev.mods.shift)
-        || (ev.key == rune::Key::Tab && ev.mods.ctrl);
+        || ev.is_command('/')
+        || tab_step(ev, tx).is_some();
     window_wide && on_key(s, ev, tx)
 }
 
+/// ⇧⌘] / ⇧⌘[ go to the next / previous tab, as in Safari, Chrome and VS Code.
+fn tab_step(ev: &KeyEvent, tx: &Tx) -> Option<bool> {
+    use std::sync::LazyLock;
+    static NEXT: LazyLock<rune::Chord> = LazyLock::new(|| rune::Chord::parse("mod+shift+]").unwrap());
+    static PREV: LazyLock<rune::Chord> = LazyLock::new(|| rune::Chord::parse("mod+shift+[").unwrap());
+    if NEXT.matches_tx(ev, tx) || NEXT.matches(ev) {
+        Some(true)
+    } else if PREV.matches_tx(ev, tx) || PREV.matches(ev) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // ⌘/ shows the keyboard shortcuts.
+    if ev.is_command('/') {
+        s.shortcuts_open = !s.shortcuts_open;
+        return true;
+    }
+    if ev.key == rune::Key::Escape && s.shortcuts_open {
+        s.shortcuts_open = false;
+        return true;
+    }
     // ⌘B (and Rune's ⇧⌘B / ⌃S) shows or hides the PR list.
     if (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt) || rune_kit::shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
@@ -674,15 +760,17 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.settings.step_zoom(0);
         return true;
     }
-    // ⌘W closes the PR's tab; ⌃Tab / ⌃⇧Tab go to the next / previous tab.
+    // ⌘W closes the PR's tab; ⇧⌘] / ⇧⌘[ go to the next / previous tab.
     if ev.is_command('w') && !ev.mods.shift && s.page == Page::Pr {
         if let Some(url) = s.pr.as_ref().map(|p| p.url.clone()) {
             s.close_tab(&url);
             return true;
         }
     }
-    if ev.key == rune::Key::Tab && ev.mods.ctrl && !s.tabs.is_empty() {
-        s.cycle_tab(!ev.mods.shift);
+    if let Some(next) = tab_step(ev, tx) {
+        if !s.tabs.is_empty() {
+            s.cycle_tab(next);
+        }
         return true;
     }
     // ⌘F finds in the diff; ⌘G / ⇧⌘G go to the next / previous match.

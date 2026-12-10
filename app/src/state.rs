@@ -343,6 +343,8 @@ pub struct State {
     /// Open PRs, in strip order; the active one's view is `pr`.
     pub tabs: Vec<Tab>,
     pub tab_drag: rune_kit::shell::TabDragState,
+    /// The keyboard shortcuts sheet (⌘/).
+    pub shortcuts_open: bool,
     pub next_epoch: u64,
     pub feed: Load<FeedList>,
     pub feed_unread_only: bool,
@@ -405,6 +407,7 @@ impl State {
             pr: None,
             tabs: Vec::new(),
             tab_drag: Default::default(),
+            shortcuts_open: false,
             next_epoch: 1,
             feed: Load::Idle,
             feed_unread_only: false,
