@@ -153,7 +153,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let ai = if s.desktop.chat_popped {
             Button::new("AI Review ↗").on_press_tx(|s: &mut State, tx: &mut Tx| crate::desktop::pop_out_chat(s, tx))
         } else {
-            Button::new(if s.inspector.is_open() { "Hide AI" } else { "AI Review" }).on_press(|s: &mut State| s.inspector.toggle())
+            Button::new(if s.inspector.is_open() { "Hide AI" } else { "AI Review" }).on_press(|s: &mut State| s.toggle_ai())
         };
         toolbar = toolbar.trailing(ai.variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘I").build(k).key("toggle-ai"));
     }
@@ -691,7 +691,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.desktop.chat_popped {
             crate::desktop::pop_out_chat(s, tx);
         } else if s.pr.is_some() {
-            s.inspector.toggle();
+            s.toggle_ai();
         }
         return true;
     }

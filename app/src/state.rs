@@ -381,6 +381,7 @@ pub struct State {
 
 impl State {
     pub fn new(handle: AppHandle<State>) -> State {
+        let settings = crate::settings::Settings::load();
         State {
             handle,
             api: None,
@@ -389,7 +390,11 @@ impl State {
             page: Page::Home,
             before_settings: Page::Home,
             sidebar: PaneState::new(300.0).range(220.0, 560.0),
-            inspector: PaneState::new(420.0).range(320.0, 820.0),
+            inspector: {
+                let mut p = PaneState::new(420.0).range(320.0, 820.0);
+                p.set_open(!settings.hide_ai);
+                p
+            },
             chat_ratio: 0.36,
             prs: Load::Idle,
             prs_refreshing: false,
@@ -419,7 +424,7 @@ impl State {
             connected_providers: None,
             font_input: TextEdit::new(""),
             mono_fonts: None,
-            settings: crate::settings::Settings::load(),
+            settings,
             desktop: Default::default(),
             scratch: TextEdit::new(""),
             images_version: 0,
@@ -1997,6 +2002,13 @@ impl State {
         edit.focused = true;
         pr.chat.input = edit;
         self.inspector.set_open(true);
+    }
+
+    /// Shows or hides the AI chat pane, remembering the choice for the next launch.
+    pub fn toggle_ai(&mut self) {
+        self.inspector.toggle();
+        self.settings.hide_ai = !self.inspector.is_open();
+        self.settings.save();
     }
 
     // --- comment feed ---------------------------------------------------------------------

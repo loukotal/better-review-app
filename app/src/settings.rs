@@ -32,6 +32,8 @@ pub struct Settings {
     pub hide_diff_comments: bool,
     /// Don't look for new versions on GitHub in the background.
     pub no_update_check: bool,
+    /// The AI chat pane is hidden (Hide AI / ⌘I), kept between launches.
+    pub hide_ai: bool,
     /// Page zoom for the whole window (⌘= / ⌘- / ⌘0); `None` is 100%.
     pub zoom: Option<f32>,
 }
