@@ -388,6 +388,23 @@ fn changes_toolbar(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         let hidden = if p.show_comments || threads == 0 { "" } else { " (hidden)" };
         bar = bar.child(label(format!("{threads} open threads{hidden} · {ai} AI findings"), k.ty.small, c.text_faint));
     }
+    if ai > 0 {
+        bar = bar.child(
+            Button::new("Copy all findings")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help("Copy every AI finding with its file and line, to paste to an agent")
+                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    let Some(p) = s.pr.as_mut() else { return };
+                    let all = p.ai_annotations();
+                    let n = all.len();
+                    tx.copy(crate::tokens::findings_for_agent(&p.url, &all));
+                    crate::state::flash(p, &format!("Copied {n} finding{}", if n == 1 { "" } else { "s" }));
+                })
+                .build(k)
+                .key("copy-findings"),
+        );
+    }
     bar
 }
 
@@ -942,6 +959,7 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
     let line = ai.line;
     // The posted comment says where it points, so it still reads right once the code moves.
     let msg = format!("`{}:{}`\n\n{}", ai.file, ai.line, ai.message.trim());
+    let for_agent = ai.for_agent();
     card(k)
         .key(format!("ai-{}", ai.id))
         .border(1.0, tone)
@@ -961,6 +979,12 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
                     if let Some(p) = s.pr.as_mut() {
                         p.hidden_ai.push(id.clone());
                         p.sync_annotations();
+                    }
+                }).build(k))
+                .child(Button::new("Copy").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).help("Copy the finding with its file and line, to paste to an agent").on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    tx.copy(for_agent.clone());
+                    if let Some(p) = s.pr.as_mut() {
+                        crate::state::flash(p, "Copied the finding");
                     }
                 }).build(k))
                 .child(

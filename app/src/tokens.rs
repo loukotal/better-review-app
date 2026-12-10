@@ -41,6 +41,22 @@ pub struct AiAnnotation {
     pub message: String,
 }
 
+impl AiAnnotation {
+    /// The finding as text to hand an agent: where it points, how serious, and what it says.
+    pub fn for_agent(&self) -> String {
+        format!("{}:{} ({})\n{}", self.file, self.line, self.severity.label().to_lowercase(), self.message.trim())
+    }
+}
+
+/// Every finding for an agent, after a line naming the PR they're about.
+pub fn findings_for_agent(pr_url: &str, all: &[&AiAnnotation]) -> String {
+    let mut out = format!("AI review findings for {pr_url}:\n");
+    for (i, a) in all.iter().enumerate() {
+        out.push_str(&format!("\n{}. {}\n", i + 1, a.for_agent()));
+    }
+    out
+}
+
 static ORDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<REVIEW_ORDER>>([\s\S]*?)<{1,2}/REVIEW_ORDER>{1,2}").unwrap());
 static ANNOTATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<<ANNOTATION\s+file="([^"]+)"\s+line="([^"]+)"\s+severity="(info|note|warning|critical|error)">>([\s\S]*?)<{1,2}/ANNOTATION>{1,2}"#).unwrap()
@@ -105,6 +121,17 @@ pub fn parse(content: &str) -> Parsed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn findings_copy_with_their_place() {
+        let a = AiAnnotation { id: "1".into(), file: "src/a.ts".into(), line: 12, severity: Severity::Warning, message: " Null check missing.\n".into() };
+        let b = AiAnnotation { id: "2".into(), file: "src/b.ts".into(), line: 3, severity: Severity::Critical, message: "Leaks the token.".into() };
+        assert_eq!(a.for_agent(), "src/a.ts:12 (warning)\nNull check missing.");
+        assert_eq!(
+            findings_for_agent("https://github.com/o/r/pull/1", &[&a, &b]),
+            "AI review findings for https://github.com/o/r/pull/1:\n\n1. src/a.ts:12 (warning)\nNull check missing.\n\n2. src/b.ts:3 (critical)\nLeaks the token.\n"
+        );
+    }
+
     use super::*;
 
     #[test]
