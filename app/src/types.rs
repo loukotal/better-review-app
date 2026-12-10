@@ -156,9 +156,18 @@ pub struct PrStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrExtras {
+    #[serde(deserialize_with = "null_default")]
     pub comments: Vec<PrComment>,
+    #[serde(deserialize_with = "null_default")]
     pub issue_comments: Vec<IssueComment>,
+    /// Null when the server's GitHub lookup failed (rate limit, network); the rest still shows.
+    #[serde(deserialize_with = "null_default")]
     pub status: PrStatus,
+}
+
+/// A field the server sends as `null` when one of its GitHub lookups fails, read as empty.
+fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 /// `{ status: "available", data } | { status: "unavailable", message }`.
