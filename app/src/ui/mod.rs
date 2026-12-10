@@ -148,7 +148,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (Page::Settings, _) => "Settings".into(),
         _ => "Better Review".into(),
     };
-    let mut toolbar = if s.tabs.is_empty() { Toolbar::new().title(title) } else { Toolbar::new().center(tab_strip(s, k)) };
+    let mut toolbar = if s.tabs.is_empty() { Toolbar::new().title(title) } else { Toolbar::new().leading(tab_strip(s, k)) };
     if s.page == Page::Pr && s.pr.is_some() {
         let ai = if s.desktop.chat_popped {
             Button::new("AI Review ↗").on_press_tx(|s: &mut State, tx: &mut Tx| crate::desktop::pop_out_chat(s, tx))
@@ -231,7 +231,7 @@ fn tab_strip(s: &State, k: &'static Kit) -> El {
             TabItem::new(t.url.clone(), title.map(|title| format!("#{} {title}", short.rsplit('#').next().unwrap_or_default())).unwrap_or(short)).icon(&PR_ICON).status(status).help(help)
         })
         .collect();
-    TabStrip::new("pr-tabs", TabOrientation::Horizontal)
+    let strip = TabStrip::new("pr-tabs", TabOrientation::Horizontal)
         .tabs(items)
         .active(active)
         .drag_state(&s.tab_drag, |s: &mut State| &mut s.tab_drag)
@@ -252,7 +252,10 @@ fn tab_strip(s: &State, k: &'static Kit) -> El {
             }
         })
         .build(k)
-        .key("pr-tabs")
+        .key("pr-tabs");
+    // In the leading slot, which starts past the traffic lights and the sidebar toggle; a little
+    // more room so the first tab does not sit against the toggle.
+    row().min_w(0.0).shrink().pl(8.0).child(strip)
 }
 
 #[cfg(test)]
