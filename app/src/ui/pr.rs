@@ -3,7 +3,7 @@
 
 use rune_kit::ScrollBar as _;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row};
-use rune_kit::diff::{Annotation, DiffMode, DiffView, FoldRow, LineRange, Side};
+use rune_kit::diff::{Annotation, DiffMode, DiffView, FoldRow, LineRange, LineRef, Side};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, FileNode, Kit, SegmentedControl, Select, SelectOption, Spinner,
     State as KitState, TextArea, Tree, TreeItem,
@@ -360,33 +360,29 @@ fn changes_toolbar(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .shortcut("⇧⌘C")
         .on_press(toggle_comments)
         .build(k);
-    let mut bar = row().key("changes-bar").w_full().px(12.0).py(6.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(tree).child(scope).child(mode).child(layout).child(comments);
-    bar = bar.child(spacer());
-    if false {
-        bar = bar.child(
-            Button::new("Ask AI about selection")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.ask_about_selection())
-                .build(k),
-        );
-        bar = bar.child(
-            Button::new("Comment")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press_tx(|s: &mut State, tx: &mut Tx| {
-                    if let Some(sel) = s.pr.as_ref().and_then(|p| p.selection) {
-                        open_composer(s, sel, String::new(), tx);
-                    }
-                })
-                .build(k),
-        );
-    }
-    let threads = p.threads().iter().filter(|t| t.is_resolved != Some(true)).count();
+    let controls = row().key("changes-bar").w_full().px(12.0).py(6.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(tree).child(scope).child(mode).child(layout).child(comments);
+    let threads = p.threads().iter().filter(|thread| thread.line.is_some() && thread.is_resolved != Some(true)).count();
     let ai = p.ai_annotations().len();
-    if threads + ai > 0 {
-        let hidden = if p.show_comments || threads == 0 { "" } else { " (hidden)" };
-        bar = bar.child(label(format!("{threads} open threads{hidden} · {ai} AI findings"), k.ty.small, c.text_faint));
+    if threads + ai == 0 {
+        return controls;
+    }
+    let mut bar = row().w_full().px(12.0).py(4.0).gap(6.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
+    let mut counts = Vec::new();
+    if threads > 0 {
+        let hidden = if p.show_comments { "" } else { " (hidden)" };
+        counts.push(format!("{threads} open thread{}{hidden}", if threads == 1 { "" } else { "s" }));
+    }
+    if ai > 0 {
+        counts.push(format!("{ai} AI finding{}", if ai == 1 { "" } else { "s" }));
+    }
+    bar = bar.child(label(counts.join(" · "), k.ty.small, c.text_muted)).child(spacer());
+    if p.scope.is_none() && p.mode == ViewMode::Original && (ai > 0 || p.show_comments) {
+        for (title, forward) in [("Previous", false), ("Next", true)] {
+            bar = bar.child(Button::new(title).variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                .help("Jump between visible open threads and AI findings")
+                .shortcut(if forward { "N" } else { "P" })
+                .on_press_tx(move |s: &mut State, tx| step_review(s, forward, tx)).build(k));
+        }
     }
     if ai > 0 {
         bar = bar.child(
@@ -405,10 +401,37 @@ fn changes_toolbar(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
                 .key("copy-findings"),
         );
     }
-    bar
+    col().w_full().child(controls).child(bar)
 }
 
-/// Shows or hides GitHub review threads in the diff, and keeps the choice for later PRs.
+fn review_stop(mut stops: Vec<(usize, LineRef)>, cursor: Option<(usize, LineRef)>, forward: bool) -> Option<(usize, LineRef)> {
+    let key = |&(file, at): &(usize, LineRef)| (file, at.line, at.side == Side::New);
+    stops.sort_unstable_by_key(key);
+    if !forward {
+        stops.reverse();
+    }
+    stops.iter().find(|stop| cursor.is_none_or(|current| {
+        if forward { key(stop) > key(&current) } else { key(stop) < key(&current) }
+    })).or_else(|| stops.first()).copied()
+}
+
+pub fn step_review(s: &mut State, forward: bool, tx: &mut Tx) {
+    let Some(view) = s.pr.as_mut() else { return };
+    let stops = view.diff.annotations().iter().filter(|note| {
+        if let Some(id) = note.id.strip_prefix("gh:").and_then(|id| id.parse().ok()) {
+            view.comment(id).is_some_and(|thread| thread.is_resolved != Some(true))
+        } else {
+            view.ai_annotation(&note.id).is_some()
+        }
+    }).map(|note| (note.file, note.at)).collect();
+    if let Some((file, at)) = review_stop(stops, view.review_cursor, forward) {
+        view.review_cursor = Some((file, at));
+        view.diff.scroll_to_line(file, at, tx);
+    } else {
+        crate::state::flash(view, "No visible threads or findings in this diff");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Find in the diff (⌘F)
 // ---------------------------------------------------------------------------------------------
@@ -420,6 +443,14 @@ fn find_bar(s: &State, k: &'static Kit) -> El {
         .appearance(rune_kit::FindBarAppearance::Inline)
         .placeholder("Find in changes")
         .input_key("diff-find-input")
+        .option(rune_kit::Switch::new(f.changed_only).label("Changed lines only").on_toggle_tx(|s: &mut State, tx| {
+            let Some(view) = s.pr.as_mut() else { return };
+            let Some(find) = view.find.as_mut() else { return };
+            find.changed_only = !find.changed_only;
+            view.refind();
+            step_find(s, true, tx);
+            tx.focus("diff-find-input", false);
+        }).build(k))
         .matches(f.active, total)
         .on_edit(|s: &mut State| &mut s.pr.as_mut().and_then(|p| p.find.as_mut()).expect("find open").edit)
         .on_change(|s: &mut State, tx: &mut Tx| {
@@ -470,6 +501,7 @@ pub fn step_find(s: &mut State, forward: bool, tx: &mut Tx) {
         return;
     }
     let i = match f.active {
+        None if !forward => n - 1,
         None => 0,
         Some(i) if forward => (i + 1) % n,
         Some(i) => (i + n - 1) % n,
@@ -526,9 +558,56 @@ fn reading_report(s: &State, k: &'static Kit, r: &ReadingDiff) -> El {
     panel
 }
 
+fn show_file(view: &mut PrView, path: &str, tx: &mut Tx) {
+    if let Some(index) = view.diff.file_index(path) {
+        view.diff.set_collapsed(index, false);
+        view.diff.scroll_to_file(index, tx);
+        view.files.select(path);
+    }
+}
+
 fn file_tree(s: &State, k: &'static Kit) -> El {
     let c = &k.c;
     let p = pr(s);
+    let filter = rune_kit::TextInput::new(&p.file_filter)
+        .width(None)
+        .placeholder("Filter files  ⇧⌘F")
+        .clear_button()
+        .clear_button_label("Clear file filter")
+        .on_action(|s: &mut State, tx| {
+            if let Some(view) = s.pr.as_mut() {
+                view.file_filter = TextEdit::default();
+                view.filter_files();
+                tx.focus("file-filter", false);
+            }
+        })
+        .on_edit(|s: &mut State| &mut s.pr.as_mut().expect("PR open").file_filter)
+        .on_change(|s: &mut State, _| {
+            if let Some(view) = s.pr.as_mut() {
+                view.filter_files();
+            }
+        })
+        .on_key(|s: &mut State, event, tx| {
+            if event.key != rune::Key::Escape { return false; }
+            if let Some(view) = s.pr.as_mut() {
+                view.file_filter = TextEdit::default();
+                view.filter_files();
+                tx.blur();
+            }
+            true
+        })
+        .on_submit(|s: &mut State, tx| {
+            let Some(view) = s.pr.as_mut() else { return };
+            let first = (0..view.files.visible_len())
+                .filter_map(|row| view.files.visible_id(row))
+                .find(|path| view.files.get(path).is_some_and(|node| !node.dir))
+                .map(str::to_owned);
+            if let Some(path) = first {
+                show_file(view, &path, tx);
+                tx.blur();
+            }
+        })
+        .build(k).key("file-filter");
     let tree = Tree::new(
         |s: &State| match s.pr.as_ref() {
             Some(p) => &p.files,
@@ -560,14 +639,20 @@ fn file_tree(s: &State, k: &'static Kit) -> El {
     .on_toggle(|_: &mut State, _: &str, _: bool, tx: &mut Tx| tx.instant())
     .on_select(|s: &mut State, id: &str, tx: &mut Tx| {
         if let Some(p) = s.pr.as_mut() {
-            if let Some(i) = p.diff.file_index(id) {
-                p.diff.scroll_to_file(i, tx);
-            }
+            show_file(p, id, tx);
         }
     })
     .build(s, k)
     .grow(1.0)
     .min_h(0.0);
+    let count = if p.files.is_filtering() {
+        let matches = p.diff.files().iter().filter(|file| p.files.is_match(file.path())).count();
+        if matches == 0 { "No matching files".into() } else { format!("{matches} of {} files", p.file_count) }
+    } else if p.file_count == 1 {
+        "1 file".into()
+    } else {
+        format!("{} files", p.file_count)
+    };
     col()
         .key("file-tree")
         .w(250.0)
@@ -575,7 +660,7 @@ fn file_tree(s: &State, k: &'static Kit) -> El {
         .min_h(0.0)
         .py(6.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], c.border_weak)
-        .child(row().px(12.0).pb(6.0).child(label(format!("{} files", p.file_count), k.ty.small_medium, c.text_muted)))
+        .child(col().w_full().px(10.0).pb(6.0).gap(6.0).child(filter).child(label(count, k.ty.small_medium, c.text_muted)))
         .child(tree)
 }
 
@@ -1231,5 +1316,24 @@ fn method_label(m: &str) -> &str {
         "rebase" => "Rebase and merge",
         "merge" => "Create merge commit",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_navigation_wraps_and_skips_duplicate_or_removed_stops() {
+        let first = (0, LineRef::new(Side::Old, 8));
+        let second = (0, LineRef::new(Side::New, 8));
+        let last = (1, LineRef::new(Side::New, 1));
+        let stops = vec![last, first, first, second];
+        assert_eq!(review_stop(stops.clone(), None, false), Some(last));
+        assert_eq!(review_stop(stops.clone(), Some(first), true), Some(second));
+        assert_eq!(review_stop(stops.clone(), Some(last), true), Some(first));
+        assert_eq!(review_stop(stops, Some(first), false), Some(last));
+        assert_eq!(review_stop(vec![last, first], Some(second), true), Some(last));
+        assert_eq!(review_stop(vec![], None, true), None);
     }
 }

@@ -51,7 +51,19 @@ pub struct Desktop {
     pub quick_query: TextEdit,
     pub quick_picked: usize,
     pub chat_popped: bool,
-    pub approve_armed: Option<Instant>,
+    approve_armed: Option<(String, String, Instant)>,
+}
+
+impl Desktop {
+    pub fn confirm_approval(&mut self, url: &str, head: &str, now: Instant) -> bool {
+        if let Some((previous, sha, armed)) = self.approve_armed.take()
+            && previous == url && sha == head && now.duration_since(armed) < Duration::from_secs(3)
+        {
+            return true;
+        }
+        self.approve_armed = Some((url.to_owned(), head.to_owned(), now));
+        false
+    }
 }
 
 impl Default for Desktop {
@@ -788,6 +800,19 @@ fn chat_window_view(s: &State, cx: &mut Cx<State>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_requires_two_presses_on_the_same_revision() {
+        let mut desktop = Desktop::default();
+        let now = Instant::now();
+        assert!(!desktop.confirm_approval("first", "abc", now));
+        assert!(!desktop.confirm_approval("second", "abc", now));
+        assert!(!desktop.confirm_approval("second", "def", now));
+        let later = now + Duration::from_secs(3);
+        assert!(!desktop.confirm_approval("second", "def", later));
+        assert!(desktop.confirm_approval("second", "def", later));
+        assert!(!desktop.confirm_approval("second", "def", later));
+    }
 
     fn pr(url: &str, requested: bool) -> SearchedPr {
         SearchedPr { url: url.into(), review_requested: requested, ..Default::default() }

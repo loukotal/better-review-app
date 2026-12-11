@@ -672,11 +672,18 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // ⌘F finds in the diff; ⌘G / ⇧⌘G go to the next / previous match.
+    if ev.is_command('f') && ev.mods.shift && s.page == Page::Pr && let Some(view) = s.pr.as_mut() {
+        view.tab = crate::state::PrTab::Changes;
+        view.show_tree = true;
+        view.file_filter.set_selection(0, view.file_filter.text.len());
+        tx.focus_when_shown("file-filter", false);
+        return true;
+    }
     if ev.is_command('f') && !ev.mods.shift && s.page == Page::Pr && s.pr.is_some() {
         pr::open_find(s);
         return true;
     }
-    if ev.is_command('g') && s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.find.is_some()) {
+    if ev.is_command('g') && s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.find.is_some() && p.tab == crate::state::PrTab::Changes && p.mode == crate::state::ViewMode::Original) {
         pr::step_find(s, !ev.mods.shift, tx);
         return true;
     }
@@ -701,19 +708,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // ⌘↵ approves the open PR; pressed twice within 3 s so a stray chord can't approve.
     let own_pr = s.pr.as_ref().and_then(|p| p.detail.ready()).and_then(|d| d.metadata.get()).and_then(|m| m.viewer_did_author) == Some(true);
-    if ev.key == rune::Key::Enter && ev.mods.cmd && !tx.text_focused() && s.page == Page::Pr && s.pr.is_some() && !own_pr {
-        let now = std::time::Instant::now();
-        match s.desktop.approve_armed {
-            Some(t) if now.duration_since(t) < std::time::Duration::from_secs(3) => {
-                s.desktop.approve_armed = None;
-                s.submit_review("approve");
-            }
-            _ => {
-                s.desktop.approve_armed = Some(now);
-                if let Some(p) = s.pr.as_mut() {
-                    crate::state::flash(p, "Press ⌘↵ again to approve");
-                }
-            }
+    if ev.key == rune::Key::Enter && ev.mods.cmd && !tx.text_focused() && s.page == Page::Pr && !own_pr && let Some(view) = s.pr.as_mut() {
+        let Some(head) = view.head_sha() else { return true };
+        if s.desktop.confirm_approval(&view.url, &head, std::time::Instant::now()) {
+            s.submit_review("approve");
+        } else {
+            crate::state::flash(view, "Press ⌘↵ again to approve");
         }
         return true;
     }
@@ -759,6 +759,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(pr) = s.pr.as_mut().filter(|_| s.page == Page::Pr) {
         if pr.tab == crate::state::PrTab::Changes {
+            if pr.scope.is_none() && pr.mode == crate::state::ViewMode::Original && ev.mods == Default::default()
+                && let rune::Key::Text(key) = &ev.key && matches!(key.as_str(), "n" | "p")
+            {
+                pr::step_review(s, key == "n", tx);
+                return true;
+            }
             return pr.diff.key(ev, tx);
         }
     }

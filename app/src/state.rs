@@ -287,6 +287,8 @@ pub struct PrView {
     pub reading_open: bool,
     pub diff: DiffState,
     pub files: TreeModel<FileNode<Change>>,
+    pub file_filter: TextEdit,
+    pub review_cursor: Option<(usize, LineRef)>,
     pub file_count: usize,
     pub show_tree: bool,
     /// GitHub review threads drawn in the diff.
@@ -824,6 +826,8 @@ impl State {
             reading_open: true,
             diff,
             files: FileTree::new().build(Vec::<(String, Change)>::new()),
+            file_filter: TextEdit::default(),
+            review_cursor: None,
             file_count: 0,
             show_tree: true,
             show_comments: !self.settings.hide_diff_comments,
@@ -1988,22 +1992,6 @@ impl State {
         });
     }
 
-    pub fn ask_about_selection(&mut self) {
-        let Some(pr) = self.pr.as_mut() else { return };
-        let Some(sel) = pr.selection else { return };
-        let path = pr.diff.files().get(sel.file).map(|f| f.path().to_owned()).unwrap_or_default();
-        let code = pr.diff.selected_text().unwrap_or_default();
-        let (a, b) = (sel.start.line.min(sel.end.line), sel.start.line.max(sel.end.line));
-        let lines = if a == b { format!("line {a}") } else { format!("lines {a}–{b}") };
-        let lang = path.rsplit('.').next().unwrap_or("");
-        let prefix = format!("About `{path}` {lines}:\n\n```{lang}\n{code}\n```\n\n");
-        let mut edit = TextEdit::new(prefix.clone());
-        edit.set_caret(prefix.len());
-        edit.focused = true;
-        pr.chat.input = edit;
-        self.inspector.set_open(true);
-    }
-
     /// Shows or hides the AI chat pane, remembering the choice for the next launch.
     pub fn toggle_ai(&mut self) {
         self.inspector.toggle();
@@ -2160,6 +2148,7 @@ impl PrView {
             }
         }
         self.file_count = files.len();
+        self.review_cursor = None;
         let entries: Vec<(String, Change)> = files
             .iter()
             .map(|f| {
@@ -2174,6 +2163,7 @@ impl PrView {
         let mut tree = FileTree::new().build(entries);
         tree.expand_all();
         self.files = tree;
+        self.filter_files();
         // Collapse what nobody reads: lockfiles, generated and very large files.
         let collapse: Vec<usize> = files.iter().enumerate().filter(|(_, f)| should_collapse(f)).map(|(i, _)| i).collect();
         self.diff.set_files(files);
@@ -2186,10 +2176,19 @@ impl PrView {
         self.refind();
     }
 
+    pub fn filter_files(&mut self) {
+        let query = self.file_filter.text.trim().to_lowercase();
+        if query.is_empty() {
+            self.files.clear_filter();
+        } else {
+            self.files.filter(|node| !node.dir && node.path.to_lowercase().contains(&query));
+        }
+    }
+
     /// Searches the files shown again for the find bar's query.
     pub fn refind(&mut self) {
         if let Some(f) = self.find.as_mut() {
-            f.matches = crate::find::search(self.diff.files(), &f.edit.text);
+            f.matches = crate::find::search(self.diff.files(), &f.edit.text, f.changed_only);
             f.active = None;
         }
     }
@@ -2235,10 +2234,25 @@ impl PrView {
     }
 
     pub fn apply_order(&mut self, order: &[String]) {
+        self.review_cursor = None;
         let mut files: Vec<FileDiff> = self.diff.files().to_vec();
         files.sort_by_key(|f| order.iter().position(|p| p == f.path()).unwrap_or(usize::MAX));
         let collapsed: Vec<String> = (0..self.diff.files().len()).filter(|&i| self.diff.collapsed(i)).map(|i| self.diff.files()[i].path().to_owned()).collect();
+        let selected = self.selection.and_then(|mut range| {
+            let path = self.diff.files().get(range.file)?.path();
+            range.file = files.iter().position(|file| file.path() == path)?;
+            Some(range)
+        });
         self.diff.set_files(files);
+        self.selection = selected;
+        self.diff.set_selection(selected);
+        if let Some(composer) = &mut self.composer && let Some(index) = self.diff.file_index(&composer.path) {
+            composer.range.file = index;
+        }
+        if let Some(ask) = &mut self.inline_ask && let Some(index) = self.diff.file_index(&ask.path) {
+            ask.range.file = index;
+        }
+        self.refind();
         for (i, f) in self.diff.files().to_vec().iter().enumerate() {
             if collapsed.iter().any(|p| p == f.path()) {
                 self.diff.set_collapsed(i, true);
