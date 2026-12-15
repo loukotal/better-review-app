@@ -12,6 +12,7 @@ pub struct Find {
     pub edit: TextEdit,
     pub matches: Vec<(usize, LineRef)>,
     pub active: Option<usize>,
+    pub changed_only: bool,
 }
 
 /// Lowercase queries match any case; one with a capital matches exactly (smart case).
@@ -21,14 +22,14 @@ fn matcher(query: &str) -> impl Fn(&str) -> bool + '_ {
     move |line: &str| if exact { line.contains(query) } else { line.to_lowercase().contains(&lower) }
 }
 
-pub fn search(files: &[FileDiff], query: &str) -> Vec<(usize, LineRef)> {
+pub fn search(files: &[FileDiff], query: &str, changed_only: bool) -> Vec<(usize, LineRef)> {
     let mut out = Vec::new();
     if query.is_empty() {
         return out;
     }
     let hit = matcher(query);
     for (fi, f) in files.iter().enumerate() {
-        match f.text(Side::New).filter(|_| f.expandable()) {
+        match f.text(Side::New).filter(|_| !changed_only && f.expandable()) {
             Some(text) => {
                 // (new line it follows, 0 for the new line itself / 1 for a removed line after it)
                 let mut found: Vec<((u32, u8), LineRef)> = text
@@ -53,7 +54,7 @@ pub fn search(files: &[FileDiff], query: &str) -> Vec<(usize, LineRef)> {
             }
             None => {
                 for l in f.hunks.iter().flat_map(|h| &h.lines) {
-                    if !hit(&l.text) {
+                    if (changed_only && l.kind == LineKind::Context) || !hit(&l.text) {
                         continue;
                     }
                     let at = match (l.new, l.old) {
@@ -62,6 +63,9 @@ pub fn search(files: &[FileDiff], query: &str) -> Vec<(usize, LineRef)> {
                         _ => continue,
                     };
                     out.push((fi, at));
+                    if out.len() == MOST {
+                        return out;
+                    }
                 }
             }
         }
@@ -82,7 +86,7 @@ mod tests {
         let old: String = (1..=30).map(|i| format!("line {i}\n")).collect();
         let new = old.replace("line 15\n", "Needle 15\n").replace("line 2\n", "needle 2\n");
         let f = FileDiff::from_texts("a.txt", &(old.clone() + "needle old\n"), &new);
-        let hits = search(&[f], "needle");
+        let hits = search(&[f], "needle", false);
         let lines: Vec<(Side, u32)> = hits.iter().map(|(_, at)| (at.side, at.line)).collect();
         assert_eq!(lines, vec![(Side::New, 2), (Side::New, 15), (Side::Old, 31)]);
     }
@@ -90,6 +94,16 @@ mod tests {
     #[test]
     fn a_capital_matches_exactly() {
         let f = FileDiff::from_texts("a.txt", "a\n", "needle\nNeedle\n");
-        assert_eq!(search(&[f], "Needle").len(), 1);
+        assert_eq!(search(&[f], "Needle", false).len(), 1);
+    }
+
+    #[test]
+    fn changed_only_skips_context_and_preserves_sides() {
+        let file = FileDiff::from_texts("a.txt", "same\nold\nsame\n", "same\nnew\nsame\n");
+        let files = [file];
+        assert!(search(&files, "same", true).is_empty());
+        assert_eq!(search(&files, "same", false).len(), 2);
+        assert_eq!(search(&files, "old", true), [(0, LineRef::new(Side::Old, 2))]);
+        assert_eq!(search(&files, "new", true), [(0, LineRef::new(Side::New, 2))]);
     }
 }

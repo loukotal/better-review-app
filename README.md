@@ -58,7 +58,12 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
   * select lines and an inline bar appears under them: **Comment** (`c`) or **Ask AI** (`a`).
     The question box opens inline, and the answer streams in under the code. The exchange
     is also kept in the chat;
-  * `j`/`k` move between hunks and `]`/`[` between files.
+  * `j`/`k` move between hunks and `]`/`[` between files. In the full Original diff,
+    `n`/`p` cycle through visible unresolved threads and AI findings;
+  * `⇧⌘F` filters the file tree by path. Enter opens the first matching file, even if
+    collapsed; Esc clears the filter. Filtering does not hide code from the diff;
+  * `⌘F` searches the Original diff. **Changed lines only** limits results to additions
+    and deletions. `⌘G`/`⇧⌘G` jump to the next/previous result.
 * **AI review** (chat pane left of the PR, `⌘I`; drag the divider to resize, double-click to reset):
   * a chat with the PR review agent, which runs its repository tools in a network-less
     Microsandbox VM;
