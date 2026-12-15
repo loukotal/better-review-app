@@ -18,6 +18,7 @@ struct Activity {
     requested: bool,
     ready: bool,
     ai: Option<usize>,
+    ai_timestamp: Option<String>,
     comment: Option<(String, String)>,
 }
 
@@ -28,6 +29,7 @@ impl Activity {
             || (self.requested && !old.requested)
             || (self.ready && !old.ready)
             || (self.ai.is_some() && self.ai != old.ai)
+            || (old.ai_timestamp.is_some() && self.ai_timestamp > old.ai_timestamp)
             || self.comment > old.comment
     }
 }
@@ -77,6 +79,7 @@ struct Item {
     reasons: Vec<&'static str>,
     activity: Activity,
     done: bool,
+    observed: Option<std::time::Instant>,
 }
 
 fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, ai: Option<&PreReview>, old: Option<&Activity>) -> Option<Item> {
@@ -87,19 +90,25 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
         && !pr.is_draft
         && pr.review_decision.as_deref() == Some("APPROVED")
         && pr.ci_status.as_ref().is_some_and(|ci| ci.state == "SUCCESS");
-    let ai = match ai {
-        Some(PreReview::Done { findings, head }) if head.as_ref().is_none_or(|h| h == &pr.head_ref_oid) => Some(*findings),
-        _ => None,
+    let (ai, observed, ai_timestamp) = match ai {
+        Some(PreReview::Done { findings, head, observed, timestamp }) if head.as_ref().is_none_or(|h| h == &pr.head_ref_oid) => {
+            (Some(*findings), *observed, timestamp.clone())
+        }
+        _ => (None, None, None),
     };
     let activity = Activity {
         head: pr.head_ref_oid.clone(),
         requested,
         ready,
         ai,
+        ai_timestamp,
         comment: reply.map(|r| (r.created_at.clone(), r.id.clone())),
     };
     let done = old.is_some_and(|previous| !activity.newer_than(previous));
     let mut reasons = Vec::new();
+    if ai.is_some() {
+        reasons.push("AI finished");
+    }
     if requested {
         reasons.push("Needs review");
     }
@@ -111,9 +120,6 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
     }
     if ready {
         reasons.push("Ready to merge");
-    }
-    if ai.is_some() {
-        reasons.push("AI finished");
     }
     if reasons.is_empty() && old.is_some_and(|prior| !activity.head.is_empty() && prior.head != activity.head) {
         reasons.push("New commits");
@@ -141,10 +147,11 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
         reasons,
         activity,
         done,
+        observed,
     })
 }
 
-const GROUPS: [&str; 5] = ["Needs review", "Updated", "Needs reply", "Ready to merge", "AI finished"];
+const GROUPS: [&str; 5] = ["AI finished", "Needs review", "Updated", "Needs reply", "Ready to merge"];
 
 impl Item {
     fn group(&self) -> &'static str {
@@ -188,7 +195,16 @@ fn items(s: &State) -> Vec<Item> {
 }
 
 fn grouped(mut rows: Vec<Item>) -> Vec<Item> {
-    rows.sort_by_key(|item| GROUPS.iter().position(|g| *g == item.group()));
+    let rank = |item: &Item| GROUPS.iter().position(|g| *g == item.group());
+    rows.sort_by(|a, b| {
+        rank(a).cmp(&rank(b)).then_with(|| {
+            if a.group() == "AI finished" {
+                b.observed.cmp(&a.observed).then_with(|| b.activity.ai_timestamp.cmp(&a.activity.ai_timestamp))
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+    });
     rows
 }
 
@@ -455,6 +471,29 @@ mod tests {
     }
 
     #[test]
+    fn completed_reviews_lead_inbox_by_observation_then_message_time() {
+        let mut p = pr();
+        p.review_requested = true;
+        let now = std::time::Instant::now();
+        let finished = |observed, time: &str| {
+            let ai = PreReview::Done {
+                findings: 0,
+                head: Some("new".into()),
+                observed,
+                timestamp: Some(time.into()),
+            };
+            classify(&p, None, None, Some(&ai), None).unwrap()
+        };
+        let running = classify(&p, None, None, Some(&PreReview::Running), None).unwrap();
+        let rows = grouped(vec![running, finished(None, "4"), finished(Some(now), "2"),
+            finished(Some(now + std::time::Duration::from_secs(1)), "1"), finished(Some(now), "3")]);
+        assert_eq!(rows[0].reasons, ["AI finished", "Needs review"]);
+        assert_eq!(rows.iter().map(|r| r.activity.ai_timestamp.as_deref()).collect::<Vec<_>>(),
+            [Some("1"), Some("3"), Some("2"), Some("4"), None]);
+        assert_eq!(rows[4].group(), "Needs review");
+    }
+
+    #[test]
     fn existing_settings_start_in_inbox_and_remember_the_classic_view() {
         use crate::settings::Settings;
         let mut settings: Settings = serde_json::from_str(r#"{"hideAi":true}"#).unwrap();
@@ -471,6 +510,8 @@ mod tests {
             assert!(classify(&p, head, None, None, None).is_none());
         }
         let ai = PreReview::Done {
+            observed: None,
+            timestamp: None,
             findings: 2,
             head: Some("old".into()),
         };
@@ -561,6 +602,8 @@ mod tests {
         comment.created_at = "3".into();
         assert!(!done(&p, Some(&comment), None));
         let ai = PreReview::Done {
+            observed: None,
+            timestamp: None,
             findings: 0,
             head: Some("new".into()),
         };

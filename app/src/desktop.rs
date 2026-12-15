@@ -32,8 +32,23 @@ const MAX_PREREVIEWS: usize = 2;
 pub enum PreReview {
     Running,
     /// `head`: the commit it reviewed, when known (an older one means new commits since).
-    Done { findings: usize, head: Option<String> },
+    Done {
+        findings: usize,
+        head: Option<String>,
+        observed: Option<Instant>,
+        timestamp: Option<String>,
+    },
     Failed(String),
+}
+
+impl PreReview {
+    fn completed(st: &AutomaticStatus, snapshot: Option<ReviewSnapshot>) -> Self {
+        let findings = snapshot.as_ref().map(|snap| ChatRender::from_snapshot(snap).annotations.len()).unwrap_or(0);
+        // Settlements have no clock. Use assistant time for history and ties in one poll.
+        let timestamp = snapshot.and_then(|snap| snap.messages.into_iter().rev()
+            .filter(|m| m.role == "assistant").find_map(|m| m.metadata.map(|meta| meta.timestamp)));
+        Self::Done { findings, head: st.head_sha.clone(), observed: None, timestamp }
+    }
 }
 
 pub struct Desktop {
@@ -55,6 +70,17 @@ pub struct Desktop {
 }
 
 impl Desktop {
+    fn record_status(&mut self, url: String, mut next: PreReview, now: Instant) {
+        if let PreReview::Done { observed, .. } = &mut next {
+            *observed = match self.prereview.get(&url) {
+                Some(PreReview::Running) => Some(now),
+                Some(PreReview::Done { observed, .. }) => *observed,
+                _ => None,
+            };
+        }
+        self.prereview.insert(url, next);
+    }
+
     pub fn confirm_approval(&mut self, url: &str, head: &str, now: Instant) -> bool {
         if let Some((previous, sha, armed)) = self.approve_armed.take()
             && previous == url && sha == head && now.duration_since(armed) < Duration::from_secs(3)
@@ -486,8 +512,7 @@ pub fn load_ai_statuses(s: &mut State, urls: Vec<String>, force: bool) {
                                 .iter()
                                 .map(|(url, st)| {
                                     let next = if st.state == "completed" {
-                                        let findings = st.session_id.as_deref().and_then(|sid| api.review_snapshot(sid).ok()).map(|snap| ChatRender::from_snapshot(&snap).annotations.len());
-                                        PreReview::Done { findings: findings.unwrap_or(0), head: st.head_sha.clone() }
+                                        PreReview::completed(st, st.session_id.as_deref().and_then(|sid| api.review_snapshot(sid).ok()))
                                     } else {
                                         PreReview::Running
                                     };
@@ -501,9 +526,10 @@ pub fn load_ai_statuses(s: &mut State, urls: Vec<String>, force: bool) {
             })
         },
         move |s, results, _| {
+            let now = Instant::now();
             for (url, next) in results {
                 if force || !s.desktop.prereview.contains_key(&url) {
-                    s.desktop.prereview.insert(url, next);
+                    s.desktop.record_status(url, next, now);
                 }
             }
             s.desktop.version += 1;
@@ -547,21 +573,21 @@ fn poll_prereviews(s: &mut State) {
             statuses
                 .into_iter()
                 .map(|(url, st)| {
-                    let findings = match (st.state.as_str(), &st.session_id) {
-                        ("completed", Some(sid)) => api.review_snapshot(sid).ok().map(|snap| ChatRender::from_snapshot(&snap).annotations.len()),
-                        _ => None,
+                    let next = match st.state.as_str() {
+                        "completed" => PreReview::completed(&st, st.session_id.as_deref().and_then(|sid| api.review_snapshot(sid).ok())),
+                        "failed" => PreReview::Failed(st.error.unwrap_or_else(|| "failed".into())),
+                        _ => PreReview::Running,
                     };
-                    (url, st, findings)
+                    (url, next)
                 })
                 .collect::<Vec<_>>()
         },
         |s, results, _| {
-            for (url, st, findings) in results {
-                let next = match st.state.as_str() {
-                    "completed" => PreReview::Done { findings: findings.unwrap_or(0), head: st.head_sha.clone() },
-                    "failed" => PreReview::Failed(st.error.unwrap_or_else(|| "failed".into())),
-                    _ => continue,
-                };
+            let now = Instant::now();
+            for (url, next) in results {
+                if matches!(next, PreReview::Running) || !matches!(s.desktop.prereview.get(&url), Some(PreReview::Running)) {
+                    continue;
+                }
                 if let PreReview::Done { findings, .. } = &next {
                     if s.settings.notify.ai_reviews {
                         let title = match &s.prs {
@@ -577,7 +603,7 @@ fn poll_prereviews(s: &mut State) {
                         notify(&format!("pre-{url}"), "AI pre-review ready", &body, Some(&url));
                     }
                 }
-                s.desktop.prereview.insert(url, next);
+                s.desktop.record_status(url, next, now);
                 s.desktop.version += 1;
             }
             if s.desktop.prereview.values().any(|p| matches!(p, PreReview::Running)) {
@@ -831,6 +857,19 @@ fn chat_window_view(s: &State, cx: &mut Cx<State>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_running_review_gets_a_new_completion_time() {
+        let mut desktop = Desktop::default();
+        let now = Instant::now();
+        let result = || PreReview::completed(&AutomaticStatus::default(), None);
+        desktop.record_status("pr".into(), result(), now);
+        assert!(matches!(desktop.prereview["pr"], PreReview::Done { observed: None, .. }));
+        desktop.record_status("pr".into(), PreReview::Running, now);
+        desktop.record_status("pr".into(), result(), now);
+        desktop.record_status("pr".into(), result(), now + Duration::from_secs(30));
+        assert!(matches!(desktop.prereview["pr"], PreReview::Done { observed: Some(t), .. } if t == now));
+    }
 
     #[test]
     fn approval_requires_two_presses_on_the_same_revision() {

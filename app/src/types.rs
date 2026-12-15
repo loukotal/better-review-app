@@ -319,10 +319,17 @@ pub struct ReviewPart {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReviewMessage {
+    pub metadata: Option<MessageMetadata>,
     pub id: String,
     pub role: String,
     pub submission_id: Option<String>,
     pub parts: Vec<ReviewPart>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MessageMetadata {
+    pub timestamp: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

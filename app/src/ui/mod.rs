@@ -608,7 +608,7 @@ fn pr_row(s: &State, k: &'static Kit, p: &SearchedPr) -> El {
     title = title.child(label(p.title.clone(), k.ty.ui_medium, if selected { c.text_strong } else { c.text_base }).truncate().grow(1.0));
     match s.desktop.prereview.get(&p.url) {
         Some(crate::desktop::PreReview::Running) => title = title.child(Badge::new("AI …").variant(BadgeVariant::Subtle).build(k).help("AI review running")),
-        Some(crate::desktop::PreReview::Done { findings, head }) => {
+        Some(crate::desktop::PreReview::Done { findings, head, .. }) => {
             let n = match findings {
                 1 => "1 finding".to_string(),
                 n => format!("{n} findings"),
