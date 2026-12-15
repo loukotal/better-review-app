@@ -3,10 +3,13 @@
 mod api;
 mod cache;
 mod desktop;
+mod drafts;
 mod expand;
 mod find;
 mod images;
+mod outbox;
 mod prompts;
+mod progress;
 mod settings;
 mod sidecar;
 mod state;

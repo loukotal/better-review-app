@@ -109,3 +109,19 @@ fn feed_row(k: &'static Kit, item: &crate::types::FeedItem) -> El {
             tx.live_only();
         })
 }
+
+/// The feed has no thread resolution or recipient, so use unread human feedback
+/// as a cue. A review decision without a message doesn't call for a reply.
+pub(super) fn reply_candidates<'a>(feed: &'a crate::types::FeedList, me: &str) -> std::collections::HashMap<&'a str, &'a crate::types::FeedItem> {
+    let mut latest = std::collections::HashMap::new();
+    for item in &feed.items {
+        if item.read_at.is_some() || item.is_bot || item.author_login.eq_ignore_ascii_case(me) || item.body.trim().is_empty() {
+            continue;
+        }
+        let current = latest.entry(item.pr_url.as_str()).or_insert(item);
+        if (&item.created_at, &item.id) > (&current.created_at, &current.id) {
+            *current = item;
+        }
+    }
+    latest
+}

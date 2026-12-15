@@ -46,11 +46,28 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
   approval markers. Open any PR by pasting its URL. `AI ▸` on a row starts an AI review in the
   background without opening the PR; the row then shows `AI …` and `AI <findings>` (`AI ↻`
   retries a failed one).
+* **Inbox** (`⌘3`) lists each PR once with all its reasons for attention. It tracks
+  review requests, updates since a local review, unread human feedback, completed AI reviews,
+  and your approved PRs with green CI. Check merge restrictions in Overview.
+  Use `J`/`K` and Enter to open a PR, `E` to mark it done or restore it, and `D` to switch
+  lists. Done is local. New activity brings the PR back.
 * **PR overview:**
   * description (Markdown), labels, checks, reviews and conversation, with commenting;
   * submit a review (comment, request changes, approve);
   * merge actions (merge, squash, rebase, queue, admin) with GitHub's reasons when blocked;
   * commit list and outdated threads.
+* **Review progress** in the full PR's Original view
+  * Click **Mark reviewed** or press `⇧R` for the current file. In **All**, select a line
+    number to mark or unmark its hunk. **Comments** in the file tree lists inline threads,
+    AI findings and drafts together.
+  * **Unreviewed** compares the latest patch against the hunks saved locally for this PR.
+    It includes reversions. **Reviewed** shows accepted hunks that still match. When the
+    comparison base changes, changed files fall back to the full GitHub patch.
+    Use **All** for GitHub's original old-side line numbers or press `E` there to toggle
+    unchanged lines once the file contents have loaded.
+* **Draft reviews** stay on this device until you submit. Choose **Save draft** in an inline
+  editor, **Suggest change** to edit the selected new lines, or **Add to review** on an AI finding.
+  Check the drafts in Overview before submitting. **Post now** sends an individual comment immediately.
 * **Changes:**
   * full PR or a single commit, unified or split view, and a file tree that stays in sync
     with scrolling;
@@ -60,7 +77,12 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
     is also kept in the chat;
   * `j`/`k` move between hunks and `]`/`[` between files. In the full Original diff,
     `n`/`p` cycle through visible unresolved threads and AI findings;
-  * `⇧⌘F` filters the file tree by path. Enter opens the first matching file, even if
+  * ⌘-click a line number in the Original diff to read the full file, see blame, or
+    browse the latest 50 commits for that file. Esc goes back.
+  * `⇧⌘F` searches tracked text files at the PR head or selected commit. Press Enter
+    to run a case-insensitive literal search and click a result to open its line.
+    Source browsing uses the local Git cache once the PR checkout is ready.
+  * `⌥⌘F` filters the file tree by path. Enter opens the first matching file, even if
     collapsed; Esc clears the filter. Filtering does not hide code from the diff;
   * `⌘F` searches the Original diff. **Changed lines only** limits results to additions
     and deletions. `⌘G`/`⇧⌘G` jump to the next/previous result.
@@ -76,11 +98,16 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
   * the agent's `ANNOTATION` findings appear **inline in the diff**, where you can post one
     as a GitHub comment or dismiss it;
   * its suggested review order can be applied to the file list.
+  * **Review changes** continues the previous conversation on the latest PR revision and asks
+    the reviewer to distinguish resolved, outstanding and new issues. Earlier messages remain
+    in the chat. Their annotations stay off the new diff.
 * **Reading view:** an AI-condensed diff, with a design, blast-radius, review-focus and unknowns
   report.
 * **Comment feed:** comments and reviews across your PRs, with unread state.
-* **GitHub writes go through the server's durable outbox:** identity-checked, retried, and
-  pinned to the head SHA.
+* **GitHub outbox** shows individual queued writes and lets you retry confirmed failures.
+  If delivery is uncertain, check GitHub before posting again. A review containing drafts uses
+  one direct `gh api` request after verifying the account and head SHA. It bypasses the outbox
+  and retains drafts on failure for manual reconciliation.
 
 * **Settings:**
   * themes: OpenCode or Neutral (System, Light or Dark appearance), plus Tokyo Night,
@@ -93,7 +120,7 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
 
   Both apply live and are kept between launches.
 
-Shortcuts: `⌘B` PR list, `⇧⌘E` file tree, `⇧⌘C` GitHub comments in the diff, `⌘E` reading view, `⌘R` refresh, `⌘1` overview,
+Press `⌘/` for the shortcut list. Use `⌘B` for the PR list, `⇧⌘E` file tree, `⇧⌘C` GitHub comments in the diff, `⌘E` reading view, `⌘R` refresh, `⌘1` overview,
 `⌘2` changes, `⌘I` AI panel, `⌘K` quick open, `⌘,` settings (again to close), `Esc` closes the comment or Ask AI box.
 
 File paths the AI mentions (`path/to/file.ts:15`) are links to that line in the diff. Images in
@@ -206,6 +233,29 @@ Then press ⌥Space, type `br`, press Tab, paste the PR URL and press Enter. The
 work: a full PR URL (anchors and `/files` are ignored), `github.com/o/r/pull/N` or `o/r#N`.
 From a terminal: `open "betterreview://open?url=<PR URL>"`. `scripts/install-macos.sh` registers
 the scheme when it installs the app.
+
+### Route GitHub PR links on macOS
+
+In a browser router that supports URL rewrites, match only GitHub PR URLs with
+`^https://github\.com/[^/]+/[^/]+/pull/[0-9]+(?:[/?#]|$)`. Replace the leading
+`https://` with `betterreview://` and send the rewritten URL to macOS to open
+with its registered handler. Leave other links in your usual browser. For example,
+test the rule's output from Terminal with the installed app:
+
+```sh
+open 'betterreview://github.com/acme/widgets/pull/42/files'
+```
+
+This opens PR 42. A router that supports encoded URL templates can instead use
+`betterreview://open?url=<percent-encoded original URL>`. The app registers only
+its custom scheme. Ordinary HTTPS links need a router to open automatically.
+
+### GitHub outbox
+
+Open **GitHub outbox** beside the PR tabs to see queued, sending, failed and
+uncertain writes for that PR, including writes from earlier sessions. **Retry**
+asks the server to retry the same failed operation. If delivery is uncertain,
+check GitHub before posting again. The app won't retry that write automatically.
 
 ## Releases
 

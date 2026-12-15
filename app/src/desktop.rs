@@ -388,7 +388,7 @@ pub fn start_prereview(s: &mut State, url: String) {
     if running >= MAX_PREREVIEWS || s.desktop.prereview.contains_key(&url) {
         return;
     }
-    begin_ai_review(s, url);
+    begin_ai_review(s, url, false);
 }
 
 /// Starts an AI review from the PR list (no concurrency cap; retries a failed one). It runs in
@@ -404,16 +404,45 @@ pub fn start_review_from_list(s: &mut State, url: String, again: bool) {
         return;
     }
     s.desktop.prereview.remove(&url);
-    begin_ai_review(s, url);
+    begin_ai_review(s, url, again);
 }
 
-fn begin_ai_review(s: &mut State, url: String) {
+fn begin_ai_review(s: &mut State, url: String, again: bool) {
     // The list (from disk) shows before the server is up; nothing could start the review yet.
     if s.api.is_none() {
         return;
     }
     s.desktop.prereview.insert(url.clone(), PreReview::Running);
     s.desktop.version += 1;
+    if again {
+        let target = url.clone();
+        s.bg("continue-review", move |api| {
+            let statuses = api.query::<HashMap<String, AutomaticStatus>>("prReview.automaticStatuses", json!({ "prUrls": [&target] }))?;
+            let st = statuses.get(&target).ok_or("Previous review unavailable")?;
+            if st.state == "running" || st.state == "starting" { return Ok(None); }
+            let sid = st.session_id.as_deref().ok_or("Previous review session unavailable")?;
+            let update = api.mutate::<Value>("prReview.pullLatest", json!({ "prUrl": target, "sessionId": sid }))?;
+            Ok(Some((sid.to_owned(), update["headSha"].as_str().map(str::to_owned))))
+        }, move |s, result, _| {
+            match result {
+                Ok(update) => {
+                    if let Some((sid, head)) = update && let Some(p) = s.pr_by_url(&url)
+                        && p.chat.session_id.as_ref() == Some(&sid) {
+                        p.chat.revision = head;
+                        p.sync_annotations();
+                        if s.pr.as_ref().is_some_and(|p| p.url == url) { s.refresh_pr(); }
+                    }
+                    schedule_prereview_poll(s);
+                }
+                Err(e) => {
+                    s.desktop.prereview.insert(url, PreReview::Failed(e));
+                    s.desktop.version += 1;
+                }
+            }
+            true
+        });
+        return;
+    }
     let mut input = json!({ "prUrl": url, "simplifiedEnglish": s.ste100 });
     if let Some(model) = s.model_intent() {
         input["model"] = model;

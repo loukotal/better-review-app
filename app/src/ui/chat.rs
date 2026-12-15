@@ -14,7 +14,7 @@ pub fn version(s: &State) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let Some(p) = s.pr.as_ref() else { return 0 };
     let c = &p.chat;
-    (s.images_version, p.diff.files().len()).hash(&mut h);
+    (s.images_version, p.diff.files().len(), p.ai_stale()).hash(&mut h);
     (c.actions_open, c.pulling, &c.notice, p.scope.is_some()).hash(&mut h);
     (p.epoch, c.version, &c.session_id, &c.status, &c.error, &c.checkout, c.starting, c.render.is_some(), p.hidden_ai.len(), s.desktop.chat_popped, &s.settings.code_theme, s.settings.theme().id).hash(&mut h);
     (s.model.as_ref().map(|m| (&m.provider_id, &m.model_id, &m.variant)), &s.thinking, s.ste100, s.model_picker, s.model_busy, &s.model_error, s.model_seq, s.models.len()).hash(&mut h);
@@ -114,7 +114,16 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         }
         b.build(k)
     };
-    let actions = row()
+    let actions = if p.ai_stale() {
+        let mut button = Button::new(if chat.pulling { "Updating…" } else { "Review changes" })
+            .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
+            .help("Continue this AI review on the latest revision and recheck earlier findings");
+        if running || chat.pulling { button = button.state(KitState::Disabled); }
+        else { button = button.on_press(|s: &mut State| s.pull_latest()); }
+        row().items_center().gap(8.0).flex_wrap()
+            .child(label("AI review is on an older commit", k.ty.small, c.warning.icon))
+            .child(button.build(k))
+    } else { row()
         .w_full()
         .gap(6.0)
         .items_center()
@@ -130,7 +139,7 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .child(quick("Order files", prompts::ORDER_FILES_PROMPT))
         .child(quick("Adversarial", prompts::ADVERSARIAL_REVIEW_PROMPT))
         .child(spacer())
-        .child(Switch::new(s.ste100).label("Simple English").on_toggle(|s: &mut State| s.ste100 = !s.ste100).build(k));
+        .child(Switch::new(s.ste100).label("Simple English").on_toggle(|s: &mut State| s.ste100 = !s.ste100).build(k)) };
 
     // Transcript.
     let mut transcript = col().key("transcript").w_full().gap(14.0).padding(14.0);
@@ -272,7 +281,7 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().gap(8.0).px(12.0).pt(10.0).pb(8.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(header).child(picker.key("model-picker")).child(if has_messages { rune::el() } else { actions }))
+        .child(col().w_full().gap(8.0).px(12.0).pt(10.0).pb(8.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(header).child(picker.key("model-picker")).child(if has_messages && !p.ai_stale() { rune::el() } else { actions }))
         .child(scroll)
         .child(col().w_full().gap(6.0).padding(12.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak).child(area).child(footer))
 }

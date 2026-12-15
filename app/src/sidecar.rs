@@ -81,7 +81,7 @@ fn server_dir() -> Option<PathBuf> {
 
 /// GUI apps on macOS get a minimal PATH; ask the user's login shell for theirs so `node`, `gh`
 /// and `git` resolve the same way they do in a terminal.
-fn login_path() -> String {
+pub(crate) fn login_path() -> String {
     let current = std::env::var("PATH").unwrap_or_default();
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let out = Command::new(&shell).args(["-ilc", "printf '__PATH__%s' \"$PATH\""]).stdin(Stdio::null()).stderr(Stdio::null()).output();

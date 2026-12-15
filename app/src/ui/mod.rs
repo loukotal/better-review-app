@@ -2,7 +2,10 @@
 
 mod chat;
 mod feed;
+pub(crate) mod inbox;
 mod pr;
+mod review;
+pub(crate) mod source;
 mod settings;
 
 use std::borrow::Cow;
@@ -134,6 +137,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = match s.page {
         _ if booting.is_some() => boot_pane(s, k, booting.unwrap_or_default()),
         Page::Pr if s.pr.is_some() => pr::view(s, k, &mut layer),
+        Page::Inbox => inbox::view(s, k),
         Page::Feed => feed::view(s, k),
         Page::Settings => settings::view(s, k),
         _ => home(s, k),
@@ -144,6 +148,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .ready()
             .map(|c| format!("{}/{} #{}", c.info.owner, c.info.repo, c.info.number()))
             .unwrap_or_else(|| pr.url.trim_start_matches("https://github.com/").to_owned()),
+        (Page::Inbox, _) => "Inbox".into(),
         (Page::Feed, _) => "Comment feed".into(),
         (Page::Settings, _) => "Settings".into(),
         _ => "Better Review".into(),
@@ -196,6 +201,7 @@ fn shortcuts_sheet(s: &State, k: &'static Kit, layer: &mut Vec<El>) {
     let quick = crate::settings::shortcut_label(s.settings.quick_open_shortcut());
     let groups: [(&str, Vec<(String, &str)>); 4] = [
         ("Window", vec![
+            ("⌘3".into(), "Inbox · J/K move, Enter open, E done, D toggle Done"),
             ("⌘K".into(), "Open a pull request"),
             (quick, "Quick open from anywhere"),
             ("⌘B".into(), "Show / hide the PR list"),
@@ -214,7 +220,13 @@ fn shortcuts_sheet(s: &State, k: &'static Kit, layer: &mut Vec<El>) {
             ("⌘E".into(), "Original / Reading view"),
             ("⇧⌘E".into(), "Show / hide the file tree"),
             ("⇧⌘C".into(), "Show / hide GitHub comments in the diff"),
+            ("⇧R".into(), "Toggle current file reviewed"),
+            ("E".into(), "Expand / fold unchanged lines"),
+            ("N / P".into(), "Next / previous thread or finding"),
             ("⌘F".into(), "Find in the diff"),
+            ("⇧⌘F".into(), "Search repository at PR revision"),
+            ("⌥⌘F".into(), "Filter changed files"),
+            ("⌘Click line number".into(), "Open file, blame and history"),
             ("⌘G / ⇧⌘G".into(), "Next / previous match"),
             ("⌘↵ twice".into(), "Approve"),
         ]),
@@ -224,7 +236,7 @@ fn shortcuts_sheet(s: &State, k: &'static Kit, layer: &mut Vec<El>) {
             ("Esc".into(), "Close the inline box"),
         ]),
     ];
-    let mut body = col().w_full().gap(14.0).px(20.0).pb(20.0);
+    let mut body = col().w_full().gap(14.0).px(20.0).pb(20.0).max_h(550.0).scroll(rune::ScrollSpec::default());
     for (title, rows) in groups {
         let mut g = col().w_full().gap(4.0).child(label(title, k.ty.small_medium, c.text_faint));
         for (keys, what) in rows {
@@ -442,6 +454,9 @@ fn sidebar(s: &State, k: &'static Kit) -> El {
             if page == Page::Settings {
                 open_settings(s);
             }
+            if page == Page::Inbox {
+                inbox::enter(s);
+            }
             if page == Page::Feed && !matches!(s.feed, Load::Ready(_)) {
                 s.load_feed(false);
             }
@@ -500,6 +515,7 @@ fn sidebar(s: &State, k: &'static Kit) -> El {
         .px(8.0)
         .pb(8.0)
         .child(nav("Pull requests", Page::Home, None))
+        .child(nav("Inbox", Page::Inbox, None))
         .child(nav("Comment feed", Page::Feed, unread))
         .child(url)
         .child(row().w_full().gap(6.0).items_center().child(filter.grow(1.0)).child(refresh))
@@ -690,9 +706,12 @@ pub fn close_inline(s: &mut State) -> bool {
 /// The shortcuts that work for the whole window, run before a focused text box sees the key:
 /// the chat input would otherwise take ⌘I as italic and ⌘B as bold, and swallow the rest.
 pub fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let window_wide = (ev.is_command('i') && !ev.mods.shift)
+    let window_wide = (ev.is_command('f') && (ev.mods.shift || ev.mods.alt))
+        || (ev.key == rune::Key::Escape && s.pr.as_ref().is_some_and(|p| p.source.is_some()))
+        || (ev.is_command('i') && !ev.mods.shift)
         || (ev.is_command('b') && !ev.mods.shift && !ev.mods.alt)
         || (ev.is_command('w') && !ev.mods.shift)
+        || ev.is_command('3')
         || ev.is_command('=')
         || ev.is_command('+')
         || ev.is_command('-')
@@ -717,6 +736,11 @@ fn tab_step(ev: &KeyEvent, tx: &Tx) -> Option<bool> {
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.shortcuts_open && ev.is_command('3') && !ev.mods.shift && !ev.mods.alt {
+        inbox::enter(s);
+        tx.blur();
+        return true;
+    }
     // ⌘/ shows the keyboard shortcuts.
     if ev.is_command('/') {
         s.shortcuts_open = !s.shortcuts_open;
@@ -774,9 +798,25 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // ⌘F finds in the diff; ⌘G / ⇧⌘G go to the next / previous match.
-    if ev.is_command('f') && ev.mods.shift && s.page == Page::Pr && let Some(view) = s.pr.as_mut() {
+    if ev.is_command('f') && ev.mods.shift && s.page == Page::Pr {
+        source::open_search(s, tx);
+        return true;
+    }
+    if s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.source.is_some()) {
+        if ev.key == rune::Key::Escape {
+            source::back(s, tx);
+            return true;
+        }
+        if ev.is_command('f') || ev.is_command('1') || ev.is_command('2') {
+            s.pr.as_mut().unwrap().source = None;
+        } else if !matches!(ev.key, rune::Key::Command(_)) || ev.is_command('g') {
+            return false;
+        }
+    }
+    if ev.is_command('f') && ev.mods.alt && s.page == Page::Pr && let Some(view) = s.pr.as_mut() {
         view.tab = crate::state::PrTab::Changes;
         view.show_tree = true;
+        view.progress.comments = false;
         view.file_filter.set_selection(0, view.file_filter.text.len());
         tx.focus_when_shown("file-filter", false);
         return true;
@@ -815,13 +855,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.desktop.confirm_approval(&view.url, &head, std::time::Instant::now()) {
             s.submit_review("approve");
         } else {
-            crate::state::flash(view, "Press ⌘↵ again to approve");
+            let prompt = if view.drafts.is_empty() { "Press ⌘↵ again to approve" } else { "Press ⌘↵ again to approve and publish all drafts" };
+            crate::state::flash(view, prompt);
         }
         return true;
     }
     if ev.is_command('r') {
         match s.page {
             Page::Pr => s.refresh_pr(),
+            Page::Inbox => inbox::refresh(s),
             Page::Feed => s.load_feed(true),
             Page::Home | Page::Settings => s.load_prs(true),
         }
@@ -841,6 +883,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if tx.text_focused() {
         return false;
+    }
+    if s.page == Page::Inbox && !s.shortcuts_open && ev.mods == Default::default() {
+        return inbox::key(s, ev, tx);
     }
     // With lines selected: `c` comments, `a` asks the AI, inline under them.
     if s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.tab == crate::state::PrTab::Changes && p.selection.is_some()) && ev.mods == Default::default() {
@@ -866,6 +911,20 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             {
                 pr::step_review(s, key == "n", tx);
                 return true;
+            }
+            if pr.tracking() && let rune::Key::Text(key) = &ev.key {
+                if ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && key.eq_ignore_ascii_case("r") {
+                    pr.mark_reviewed(pr.diff.visible_file(), None, tx);
+                    return true;
+                }
+                if key == "e" && ev.mods == Default::default() {
+                    if pr.progress.filter == crate::progress::Filter::All {
+                        pr.toggle_context();
+                    } else {
+                        crate::state::flash(pr, "Choose All to expand unchanged lines");
+                    }
+                    return true;
+                }
             }
             return pr.diff.key(ev, tx);
         }

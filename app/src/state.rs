@@ -44,6 +44,7 @@ pub enum Boot {
 pub enum Page {
     Home,
     Pr,
+    Inbox,
     Feed,
     Settings,
 }
@@ -107,6 +108,12 @@ impl ChatRender {
             .iter()
             .map(|m| {
                 let user = m.role == "user";
+                // The old transcript is still readable, but its line numbers and reading
+                // order belong to the previous checkout, including after a restart.
+                if user && m.parts.iter().any(|p| p.text.as_deref().is_some_and(|t| t.starts_with("Pulled the latest full PR into this review session."))) {
+                    annotations.clear();
+                    order = None;
+                }
                 let parts = m
                     .parts
                     .iter()
@@ -172,6 +179,7 @@ fn summarize_input(v: &Value) -> String {
 
 pub struct Chat {
     pub session_id: Option<String>,
+    pub revision: Option<String>,
     pub render: Option<ChatRender>,
     pub stop: Option<Arc<AtomicBool>>,
     pub input: TextEdit,
@@ -191,7 +199,7 @@ pub struct Chat {
 
 impl Chat {
     fn new() -> Chat {
-        Chat { session_id: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0, actions_open: false, pulling: false, sending: None, notice: None }
+        Chat { session_id: None, revision: None, render: None, stop: None, input: TextEdit::new(""), status: None, error: None, checkout: String::new(), starting: false, version: 0, actions_open: false, pulling: false, sending: None, notice: None }
     }
     pub fn running(&self) -> bool {
         self.render.as_ref().is_some_and(|r| r.running)
@@ -207,6 +215,7 @@ impl Drop for Chat {
 }
 
 pub struct Composer {
+    pub draft_index: Option<usize>,
     pub range: LineRange,
     pub path: String,
     pub edit: TextEdit,
@@ -269,6 +278,7 @@ fn retire(pr: PrView) {
 }
 
 pub struct PrView {
+    pub source: Option<crate::ui::source::Browser>,
     pub epoch: u64,
     pub url: String,
     pub tab: PrTab,
@@ -289,6 +299,7 @@ pub struct PrView {
     pub files: TreeModel<FileNode<Change>>,
     pub file_filter: TextEdit,
     pub review_cursor: Option<(usize, LineRef)>,
+    pub progress: crate::progress::Progress,
     pub file_count: usize,
     pub show_tree: bool,
     /// GitHub review threads drawn in the diff.
@@ -297,6 +308,8 @@ pub struct PrView {
     pub composer: Option<Composer>,
     pub inline_ask: Option<InlineAsk>,
     pub reply: Option<(u64, TextEdit)>,
+    pub drafts: Vec<crate::drafts::Draft>,
+    pub sending_review: bool,
     pub review_body: TextEdit,
     pub pending: Vec<PendingComment>,
     pub next_pending: u64,
@@ -309,6 +322,7 @@ pub struct PrView {
     pub chat: Chat,
     pub hidden_ai: Vec<String>,
     pub pending_writes: u32,
+    pub outbox: crate::outbox::Outbox,
     pub notice: Option<(bool, String)>,
     pub merge_busy: bool,
     pub open_select: Option<&'static str>,
@@ -348,6 +362,7 @@ pub struct State {
     /// The keyboard shortcuts sheet (⌘/).
     pub shortcuts_open: bool,
     pub next_epoch: u64,
+    pub inbox: crate::ui::inbox::Inbox,
     pub feed: Load<FeedList>,
     pub feed_unread_only: bool,
     pub models: Vec<ModelInfo>,
@@ -411,6 +426,7 @@ impl State {
             tab_drag: Default::default(),
             shortcuts_open: false,
             next_epoch: 1,
+            inbox: crate::ui::inbox::Inbox::load(),
             feed: Load::Idle,
             feed_unread_only: false,
             models: Vec::new(),
@@ -603,6 +619,9 @@ impl State {
                         let all: Vec<String> = list.prs.iter().map(|p| p.url.clone()).collect();
                         s.prs = Load::Ready(list.prs);
                         s.prs_version += 1;
+                        if s.page == Page::Inbox {
+                            crate::ui::inbox::load_reviews(s);
+                        }
                         crate::desktop::load_ai_statuses(s, all, false);
                         if !urls.is_empty() {
                             s.load_ci(urls);
@@ -751,6 +770,10 @@ impl State {
     /// Closes a tab; closing the shown one shows its neighbour (or the home page).
     pub fn close_tab(&mut self, url: &str) {
         let Some(i) = self.tabs.iter().position(|t| t.url == url) else { return };
+        if let Some(pr) = self.pr_by_url(url).filter(|p| p.sending_review) {
+            pr.notice = Some((false, "Wait for the review to finish sending before closing this tab.".into()));
+            return;
+        }
         let tab = self.tabs.remove(i);
         if let Some(pr) = tab.parked {
             retire(pr);
@@ -801,7 +824,7 @@ impl State {
     }
 
     /// The view of the PR at `url`, shown or parked in a tab.
-    fn pr_by_url(&mut self, url: &str) -> Option<&mut PrView> {
+    pub(crate) fn pr_by_url(&mut self, url: &str) -> Option<&mut PrView> {
         if self.pr.as_ref().is_some_and(|p| p.url == url) {
             return self.pr.as_mut();
         }
@@ -813,7 +836,12 @@ impl State {
         self.next_epoch += 1;
         let mut diff = DiffState::new(Vec::new());
         diff.set_mode(self.settings.diff_mode());
+        let (drafts, notice) = match crate::drafts::load(&url) {
+            Ok(drafts) => (drafts, None),
+            Err(e) => (Vec::new(), Some((false, format!("Could not load review drafts: {e}")))),
+        };
         let mut pr = PrView {
+            source: None,
             epoch,
             url: url.clone(),
             tab: PrTab::Changes,
@@ -831,6 +859,7 @@ impl State {
             files: FileTree::new().build(Vec::<(String, Change)>::new()),
             file_filter: TextEdit::default(),
             review_cursor: None,
+            progress: crate::progress::Progress::load(&url),
             file_count: 0,
             show_tree: true,
             show_comments: !self.settings.hide_diff_comments,
@@ -838,6 +867,8 @@ impl State {
             composer: None,
             inline_ask: None,
             reply: None,
+            drafts,
+            sending_review: false,
             review_body: TextEdit::new(""),
             pending: Vec::new(),
             next_pending: 1,
@@ -848,7 +879,8 @@ impl State {
             chat: Chat::new(),
             hidden_ai: Vec::new(),
             pending_writes: 0,
-            notice: None,
+            outbox: Default::default(),
+            notice,
             merge_busy: false,
             open_select: None,
             client_id: uuid(),
@@ -870,8 +902,8 @@ impl State {
                 seeded[PrDetail::IDX] = true;
             }
             if let Some(c) = e.core.clone() {
+                pr.core = Load::Ready(c.clone());
                 pr.set_files(parse(&c.diff));
-                pr.core = Load::Ready(c);
                 seeded[<Arc<PrCore>>::IDX] = true;
             }
             pr.sync_annotations();
@@ -1053,6 +1085,7 @@ impl State {
 
     /// Keeps a visible-client lease on the GitHub outbox for this PR while it is open.
     fn heartbeat_loop(&mut self) {
+        self.refresh_outbox();
         let Some(pr) = self.pr.as_ref() else { return };
         let Some(scope) = pr.scope_json() else { return };
         let epoch = pr.epoch;
@@ -1279,7 +1312,7 @@ impl State {
             |pr, r, _| {
                 pr.chat.starting = false;
                 match r {
-                    Ok(p) => pr.chat.session_id = Some(p.session.id),
+                    Ok(p) => { pr.chat.revision = p.session_head_sha.or(p.head_sha); pr.chat.session_id = Some(p.session.id); },
                     Err(e) => pr.chat.error = Some(e),
                 }
                 true
@@ -1454,11 +1487,16 @@ impl State {
                 pr.chat.pulling = false;
                 match r {
                     Ok(v) => {
+                        pr.chat.revision = v["headSha"].as_str().map(str::to_owned);
+                        pr.sync_annotations();
                         let sha: String = v["headSha"].as_str().unwrap_or("").chars().take(7).collect();
                         if v["changed"].as_bool() == Some(true) {
                             pr.chat.notice = Some(format!("Updated to {sha}. Continuing the review in this conversation."));
                             // The diff on screen is still the old revision.
-                            pr.after(0, |s| s.refresh_pr());
+                            let epoch = pr.epoch;
+                            pr.after(0, move |s| {
+                                if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) { s.refresh_pr(); }
+                            });
                         } else {
                             pr.chat.notice = Some(format!("Up to date at {sha}. Run a review again to recheck this revision."));
                         }
@@ -1511,7 +1549,7 @@ impl State {
         self.bg_pr("prReview.create", move |api| api.mutate::<SessionPayload>("prReview.create", input), |pr, r, _| {
             pr.chat.starting = false;
             match r {
-                Ok(p) => pr.chat.session_id = Some(p.session.id),
+                Ok(p) => { pr.chat.revision = p.session_head_sha.or(p.head_sha); pr.chat.session_id = Some(p.session.id); },
                 Err(e) => pr.chat.error = Some(e),
             }
             true
@@ -1621,11 +1659,18 @@ impl State {
     pub fn github_write_op(&mut self, op: String, action: Value, done: impl FnOnce(&mut PrView, Result<(), String>) + Send + 'static) {
         self.keep_tab();
         let Some(actor) = self.actor.clone() else {
-            // Not known yet (the server may still be resolving it): ask now, then write.
+            // Identity can arrive after the user has switched tabs.
+            let Some(epoch) = self.pr.as_ref().map(|pr| pr.epoch) else { return };
             self.bg(
                 "identity-now",
                 |api| api.query::<Identity>("githubOutbox.identity", Value::Null),
                 move |s, r, _| {
+                    if !s.pr.as_ref().is_some_and(|pr| pr.epoch == epoch) {
+                        if let Some(pr) = s.pr_by_epoch(epoch) {
+                            done(pr, Err("PR changed before GitHub identity was confirmed. Nothing was sent.".into()));
+                        }
+                        return true;
+                    }
                     match r.ok().and_then(|i| i.actor) {
                         Some(a) => {
                             s.actor = Some(a);
@@ -1652,48 +1697,44 @@ impl State {
             "action": action,
             "dependencies": [],
         });
+        let epoch = pr.epoch;
+        let handle = self.handle.clone();
         self.bg_pr(
             "githubOutbox.enqueue",
             move |api| {
-                let receipt = api.mutate::<OutboxReceipt>("githubOutbox.enqueue", command);
-                // Wait (bounded) for the background worker to deliver it.
-                let mut outcome = receipt.clone().map(|r| r.outcome.clone());
-                if let Ok(r) = &receipt {
-                    if r.outcome == "rejected" {
-                        let msg = r.error.as_ref().map(|e| e.message.clone()).unwrap_or_else(|| "GitHub rejected the change".into());
-                        return Err(msg);
-                    }
-                    for i in 0..45u64 {
-                        // Most writes land within a second: check early, then back off.
-                        std::thread::sleep(std::time::Duration::from_millis((150 + i * 150).min(750)));
-                        let snap = api.query::<Value>("githubOutbox.snapshot", scope.clone());
-                        let Ok(snap) = snap else { break };
-                        let ops = snap.get("operations").and_then(Value::as_array).cloned().unwrap_or_default();
-                        let busy = ops.iter().any(|o| matches!(o.get("status").and_then(Value::as_str), Some("queued" | "inflight")));
-                        if let Some(err) = ops.iter().rev().find_map(|o| {
-                            (o.get("status").and_then(Value::as_str) == Some("retry-failed"))
-                                .then(|| o.pointer("/error/message").and_then(Value::as_str).unwrap_or("GitHub write failed").to_owned())
-                        }) {
-                            outcome = Err(err);
-                            break;
-                        }
-                        if !busy {
-                            break;
-                        }
+                let receipt = api.mutate::<OutboxReceipt>("githubOutbox.enqueue", command)?;
+                let Some(operation) = receipt.operation else {
+                    return Err(receipt.error.map(|e| e.message).unwrap_or_else(|| "GitHub rejected the change".into()));
+                };
+                // A duplicate receipt can refer to an earlier operation with the same content.
+                let id = operation.command.operation_id;
+                for i in 0..45u64 {
+                    std::thread::sleep(std::time::Duration::from_millis((150 + i * 150).min(750)));
+                    let Ok(snapshot) = api.query::<crate::outbox::Snapshot>("githubOutbox.snapshot", &scope) else { break };
+                    let outcome = snapshot.outcome(&id);
+                    handle.update_if(move |s, _| s.pr_by_epoch(epoch).is_some_and(|pr| pr.update_outbox(Ok(snapshot))));
+                    if let Some(result) = outcome {
+                        return Ok((id, result));
                     }
                 }
-                outcome
+                Ok((id, Err("Delivery pending. Check the GitHub outbox.".into())))
             },
-            move |pr, r, _| {
+            move |pr, r: ApiResult<(String, ApiResult<()>)>, _| {
                 pr.pending_writes = pr.pending_writes.saturating_sub(1);
-                done(pr, r.map(|_| ()));
+                let result = r.and_then(|(id, result)| {
+                    if let Some(pc) = pr.pending.iter_mut().find(|pc| pc.op == op) {
+                        pc.op = id;
+                    }
+                    result
+                });
+                done(pr, result);
                 true
             },
         );
         self.after_write();
     }
 
-    fn after_write(&mut self) {
+    pub(crate) fn after_write(&mut self) {
         let Some(epoch) = self.pr.as_ref().map(|p| p.epoch) else { return };
         let h = self.handle.clone();
         // Refresh comments once the write has had time to land.
@@ -1703,6 +1744,7 @@ impl State {
                 h.update_if(move |s, _| {
                     if s.pr.as_ref().is_some_and(|p| p.epoch == epoch) {
                         s.refresh_extras();
+                        s.refresh_outbox();
                     }
                     false
                 });
@@ -1711,6 +1753,10 @@ impl State {
     }
 
     pub fn submit_composer(&mut self) {
+        if self.pr.as_ref().and_then(|p| p.composer.as_ref()).is_some_and(|c| c.draft_index.is_some()) {
+            self.save_draft();
+            return;
+        }
         let Some(pr) = self.pr.as_mut() else { return };
         let Some(c) = pr.composer.as_ref() else { return };
         let body = c.edit.text.trim().to_owned();
@@ -1767,9 +1813,15 @@ impl State {
     pub fn send_pending(&mut self, id: u64) {
         let Some(pr) = self.pr.as_mut() else { return };
         let Some(pc) = pr.pending.iter_mut().find(|p| p.id == id) else { return };
+        if pr.outbox.snapshot.find(&pc.op).is_some() {
+            let op = pc.op.clone();
+            pr.outbox.open = true;
+            self.retry_outbox(op);
+            return;
+        }
         pc.error = None;
         pc.sent_at = None;
-        pc.op = uuid();
+        if pc.op.is_empty() { pc.op = uuid(); }
         let (op, action) = (pc.op.clone(), pc.action.clone());
         self.github_write_op(op, action, move |pr, r| {
             let ok = r.is_ok();
@@ -1795,7 +1847,10 @@ impl State {
         edit.set_caret(pc.body.len());
         edit.focused = true;
         match pc.target {
-            PendingTarget::Inline(range, path) => pr.composer = Some(Composer { range, path, edit }),
+            PendingTarget::Inline(mut range, path) => {
+                if let Some(i) = pr.diff.file_index(&path) { range.file = i; }
+                pr.composer = Some(Composer { range, path, edit, draft_index: None });
+            }
             PendingTarget::Reply(root) => pr.reply = Some((root, edit)),
             PendingTarget::Issue => pr.conversation = edit,
         }
@@ -1870,10 +1925,90 @@ impl State {
         });
     }
 
+    pub fn save_draft(&mut self) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        let Some(c) = &pr.composer else { return };
+        let Some(head) = pr.head_sha() else { return };
+        if pr.sending_review || c.edit.text.trim().is_empty() { return }
+        if !pr.tracking() || (pr.incremental() && c.range.end.side == Side::Old) {
+            pr.notice = Some((false, "Use the full original diff to draft a review.".into()));
+            return;
+        }
+        let draft = match crate::drafts::Draft::new(c.path.clone(), head, c.range, c.edit.text.trim().into()) {
+            Ok(d) => d,
+            Err(e) => { pr.notice = Some((false, e)); return }
+        };
+        let mut next = pr.drafts.clone();
+        if let Some(i) = c.draft_index {
+            next[i] = draft;
+        } else {
+            next.push(draft);
+        }
+        if pr.replace_drafts(next) {
+            pr.composer = None;
+            pr.sync_annotations();
+        }
+    }
+
+    pub fn discard_draft(&mut self, i: usize) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        if pr.sending_review || i >= pr.drafts.len() || pr.composer.as_ref().is_some_and(|c| c.draft_index.is_some()) { return }
+        let mut next = pr.drafts.clone();
+        next.remove(i);
+        if pr.replace_drafts(next) { pr.sync_annotations() }
+    }
+
+    fn submit_batch(&mut self, head: String, kind: &str, body: String) {
+        self.keep_tab();
+        let Some(pr) = self.pr.as_mut() else { return };
+        if pr.sending_review { return }
+        if pr.composer.as_ref().is_some_and(|c| c.draft_index.is_some() || !c.edit.text.trim().is_empty()) {
+            pr.notice = Some((false, "Save or cancel the open inline comment first.".into()));
+            return;
+        }
+        let Some(actor) = self.actor.as_ref().map(|a| a.id) else {
+            pr.notice = Some((false, "Waiting for GitHub account verification. Try again shortly.".into()));
+            return;
+        };
+        let payload = match crate::drafts::review(&head, kind, &body, &pr.drafts) {
+            Ok(payload) => payload,
+            Err(e) => { pr.notice = Some((false, e)); return }
+        };
+        let epoch = pr.epoch;
+        let url = pr.url.clone();
+        pr.sending_review = true;
+        pr.notice = None;
+        self.bg("submit-review", move |_| crate::drafts::submit(&url, actor, payload), move |s, result, _| {
+            let Some(pr) = s.pr_by_epoch(epoch) else { return false };
+            pr.sending_review = false;
+            if let Err(e) = result {
+                pr.notice = Some((false, e));
+                return true;
+            }
+            if pr.review_body.text.trim() == body { pr.review_body = TextEdit::new("") }
+            pr.drafts.clear();
+            pr.record_submission(head);
+            pr.sync_annotations();
+            match crate::drafts::save(&pr.url, &[]) {
+                Ok(()) => flash(pr, "Review sent"),
+                Err(e) => pr.notice = Some((false, format!("Review sent, but local drafts may reappear. Do not resend. {e}"))),
+            }
+            let url = pr.url.clone();
+            s.fetch_extras(&url, Policy::Force);
+            s.fetch_detail(&url, Policy::Force, true);
+            s.load_prs(true);
+            true
+        });
+    }
+
     pub fn submit_review(&mut self, kind: &str) {
         let Some(pr) = self.pr.as_mut() else { return };
         let Some(head) = pr.head_sha() else { return };
         let body = pr.review_body.text.trim().to_owned();
+        if !pr.drafts.is_empty() {
+            self.submit_batch(head, kind, body);
+            return;
+        }
         if kind != "approve" && body.is_empty() {
             pr.notice = Some((false, "Write a review summary first.".into()));
             return;
@@ -1887,6 +2022,7 @@ impl State {
         self.github_write_with(json!({ "kind": kind, "expectedHeadSha": head, "body": body }), move |pr, r| match r {
             Ok(()) => {
                 flash(pr, if approving { "Approved" } else { "Review sent" });
+                pr.record_submission(head);
                 pr.review_body = TextEdit::new("");
             }
             Err(e) => {
@@ -2069,7 +2205,7 @@ impl PrView {
         tx.instant();
         let shown = self.core.ready();
         // Same revision: keep the diff state (scroll, selection, collapsed files, composer).
-        let changed = shown.is_none_or(|c| c.head_sha != core.head_sha || c.diff != core.diff);
+        let changed = shown.is_none_or(|c| c.head_sha != core.head_sha || c.diff != core.diff || c.comparison_base_sha != core.comparison_base_sha);
         if changed && shown.is_some() && self.composer.as_ref().is_some_and(|c| !c.edit.text.trim().is_empty()) {
             // Swapping the diff would drop the comment being written and move its lines; keep
             // the revision it is anchored to (the cache already has the new one).
@@ -2080,10 +2216,10 @@ impl PrView {
             self.heads.clear();
             self.heads_asked.clear();
         }
-        if changed && self.scope.is_none() && self.mode == ViewMode::Original {
+        self.core = Load::Ready(core.clone());
+        if changed && self.tracking() {
             self.set_files(parse(&core.diff));
         }
-        self.core = Load::Ready(core);
     }
 
     fn apply_extras(&mut self, r: Result<PrExtras, String>, _: &mut Tx) {
@@ -2101,6 +2237,15 @@ impl PrView {
             Err(e) => fail(&mut self.detail, &mut self.notice, e),
         }
         self.settle_optimistic();
+    }
+
+    fn replace_drafts(&mut self, drafts: Vec<crate::drafts::Draft>) -> bool {
+        if let Err(e) = crate::drafts::save(&self.url, &drafts) {
+            self.notice = Some((false, format!("Could not save drafts: {e}")));
+            return false;
+        }
+        self.drafts = drafts;
+        true
     }
 
     pub fn head_sha(&self) -> Option<String> {
@@ -2142,6 +2287,16 @@ impl PrView {
     }
 
     pub fn set_files(&mut self, files: Vec<FileDiff>) {
+        let files = if self.tracking() && let Some(c) = self.core.ready() {
+            self.progress.reset(files, &c.comparison_base_sha, &c.head_sha)
+        } else {
+            self.progress.expanded = false;
+            files
+        };
+        self.display_files(files);
+    }
+
+    pub(crate) fn display_files(&mut self, files: Vec<FileDiff>) {
         let mut files = order_files(files);
         if self.shows_head() {
             for f in files.iter_mut() {
@@ -2198,7 +2353,7 @@ impl PrView {
 
     /// Whether the diff shown is the PR's own (head against base), which the head texts fit.
     fn shows_head(&self) -> bool {
-        self.scope.is_none() && self.mode == ViewMode::Original
+        self.tracking() && self.progress.filter == crate::progress::Filter::All
     }
 
     /// Puts the fetched head texts behind the files shown, keeping what is collapsed and
@@ -2231,6 +2386,7 @@ impl PrView {
                 self.diff.set_collapsed(i, true);
             }
         }
+        if self.progress.expanded { self.expand_context(); }
         self.diff.set_selection(selection);
         self.sync_annotations();
         self.refind();
@@ -2281,7 +2437,12 @@ impl PrView {
         self.optimistic_draft.or(meta.map(|m| m.draft)).or(status.map(|st| st.draft)).unwrap_or(false)
     }
 
+    pub fn ai_stale(&self) -> bool {
+        self.scope.is_none() && self.chat.revision.as_deref().zip(self.core.ready()).is_some_and(|(sha, c)| sha != c.head_sha)
+    }
+
     pub fn ai_annotations(&self) -> Vec<&AiAnnotation> {
+        if self.ai_stale() { return Vec::new(); }
         self.chat.render.as_ref().map(|r| r.annotations.iter().filter(|a| !self.hidden_ai.contains(&a.id)).collect()).unwrap_or_default()
     }
 
@@ -2322,10 +2483,17 @@ impl PrView {
     pub fn sync_annotations(&mut self) {
         let mut out = Vec::new();
         let in_full_scope = self.scope.is_none();
+        if in_full_scope && self.mode == ViewMode::Original && let Some(head) = self.head_sha() {
+            for (i, d) in self.drafts.iter().enumerate() {
+                if d.head == head && !(self.incremental() && d.range(0).end.side == Side::Old) && let Some(file) = self.diff.file_index(&d.path) {
+                    out.push(Annotation::new(file, d.range(file).end, format!("draft:{i}")));
+                }
+            }
+        }
         for c in self.threads().into_iter().filter(|_| self.show_comments) {
             let Some(line) = c.line else { continue };
             // GitHub anchors comments against the PR head; commit-scoped diffs can't place them.
-            if !in_full_scope && self.mode == ViewMode::Original {
+            if (!in_full_scope && self.mode == ViewMode::Original) || (self.incremental() && c.side == "LEFT") {
                 continue;
             }
             if let Some(file) = self.diff.file_index(&c.path) {
@@ -2352,7 +2520,7 @@ impl PrView {
             out.push(Annotation::new(c.range.file, c.range.end, "composer"));
         }
         for pc in &self.pending {
-            if let PendingTarget::Inline(range, path) = &pc.target {
+            if let PendingTarget::Inline(range, path) = &pc.target && !(self.incremental() && range.end.side == Side::Old) {
                 if let Some(file) = self.diff.file_index(path) {
                     out.push(Annotation::new(file, range.end, format!("pending:{}", pc.id)));
                 }
@@ -2456,26 +2624,25 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Accepts `betterreview://open?url=<encoded PR URL>`, `betterreview://open/<PR URL>`, a raw
-/// `https://github.com/o/r/pull/N` URL, or `o/r#N`.
+/// Accept a browser router's scheme rewrite, a quicklink, or a pasted PR reference.
 pub fn pr_from_link(link: &str) -> Option<String> {
+    static PR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:(?i:https?://github\.com/|github\.com/))?([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)(?:/pull/|#)([0-9]+)(?:[/?#]|$)").unwrap()
+    });
     let link = link.trim();
-    let decoded = percent_decode(link);
-    if let Some(i) = decoded.find("github.com/") {
-        let candidate = format!("https://{}", &decoded[i..]);
-        if parse_pr_url(&candidate).is_some() {
-            return Some(canonical_pr_url(&candidate));
-        }
+    let target = if let Some(query) = link.strip_prefix("betterreview://open?") {
+        query.split('&').find_map(|part| part.strip_prefix("url="))?
+    } else {
+        link.strip_prefix("betterreview://open/").or_else(|| link.strip_prefix("betterreview://")).unwrap_or(link)
+    };
+    let decoded = percent_decode(target);
+    let captures = PR.captures(&decoded)?;
+    let (owner, repo) = (&captures[1], &captures[2]);
+    let number = captures[3].parse::<u64>().ok()?;
+    if number == 0 || matches!(repo, "." | "..") {
+        return None;
     }
-    // Shorthand: owner/repo#123 or owner/repo/pull/123
-    let tail = decoded.rsplit("url=").next().unwrap_or(&decoded);
-    let tail = tail.trim_start_matches("betterreview://").trim_start_matches("open/").trim_start_matches("open?");
-    if let Some((repo, num)) = tail.split_once('#') {
-        if repo.matches('/').count() == 1 && num.chars().all(|c| c.is_ascii_digit()) && !num.is_empty() {
-            return Some(format!("https://github.com/{repo}/pull/{num}"));
-        }
-    }
-    None
+    Some(format!("https://github.com/{owner}/{repo}/pull/{number}"))
 }
 
 pub fn canonical_pr_url(url: &str) -> String {
@@ -2493,6 +2660,19 @@ pub fn open_external(url: &str) {
 #[cfg(test)]
 mod link_tests {
     use super::pr_from_link;
+
+    #[test]
+    fn browser_router_links() {
+        let want = Some("https://github.com/acme/widgets/pull/42".to_owned());
+        assert_eq!(pr_from_link("betterreview://github.com/acme/widgets/pull/42/files?diff=split#x"), want);
+        assert_eq!(pr_from_link("betterreview://acme/widgets/pull/42"), want);
+        assert_eq!(pr_from_link("betterreview://open?source=test&url=acme/widgets%2342"), want);
+        for bad in ["https://notgithub.com/a/b/pull/1", "https://example.com/?url=https://github.com/a/b/pull/1",
+                    "betterreview://github.com/a/b/issues/1", "betterreview://github.com/a/b/pull/0",
+                    "betterreview://github.com/a/b/pull/1x", "betterreview://open?url=a/..%231"] {
+            assert_eq!(pr_from_link(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn parses_links() {
@@ -2553,5 +2733,30 @@ mod pending_tests {
         assert!(landed(&x, &untagged(PendingTarget::Inline(range, "a.sql".into()), "whoa whoa whoa")), "marker stripped before comparing");
         assert!(landed(&x, &untagged(PendingTarget::Reply(10), "sound the alarm")));
         assert_eq!(super::strip_op_marker("hi <!-- not ours -->"), "hi <!-- not ours -->");
+    }
+}
+
+#[cfg(test)]
+mod review_revision_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_keeps_transcript_but_only_anchors_current_findings() {
+        let message = |role: &str, body: &str| ReviewMessage {
+            role: role.to_owned(),
+            parts: vec![ReviewPart { kind: "text".into(), text: Some(body.into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let render = ChatRender::from_snapshot(&ReviewSnapshot {
+            messages: vec![
+                message("assistant", r#"<<ANNOTATION file="a" line="4" severity="warning">>Old<</ANNOTATION>>"#),
+                message("user", "Pulled the latest full PR into this review session. Previous revision: abc."),
+                message("assistant", r#"<<ANNOTATION file="a" line="9" severity="warning">>Current<</ANNOTATION>>"#),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(render.messages.len(), 3);
+        assert_eq!(render.annotations.len(), 1);
+        assert_eq!(render.annotations[0].line, 9);
     }
 }

@@ -398,6 +398,7 @@ pub struct SessionRef {
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionPayload {
     pub session: SessionRef,
+    pub session_head_sha: Option<String>,
     pub head_sha: Option<String>,
 }
 
@@ -536,8 +537,25 @@ pub struct OutboxError {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+pub struct OutboxAction {
+    pub kind: String,
+    pub body: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxCommand {
+    pub operation_id: String,
+    pub action: OutboxAction,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OutboxOperation {
+    pub command: OutboxCommand,
+    pub revision: u64,
+    pub attempts: u64,
+    pub archived_at: Option<String>,
     pub status: String,
     pub error: Option<OutboxError>,
 }

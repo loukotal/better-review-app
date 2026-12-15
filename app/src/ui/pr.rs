@@ -21,11 +21,15 @@ fn pr(s: &State) -> &PrView {
 pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let p = pr(s);
+    if let Some(browser) = &p.source { return super::source::view(browser, k); }
     let body = match p.tab {
         PrTab::Overview => overview(s, k),
         PrTab::Changes => changes(s, k, layer),
     };
     let mut page = col().w_full().h_full().min_h(0.0).fill(c.bg_base).child(header(s, k).key("pr-header"));
+    if p.outbox.open {
+        page = page.child(outbox_panel(p, k));
+    }
     if let Some((false, msg)) = &p.notice {
         let callout = Callout::danger();
         page = page.child(
@@ -46,6 +50,47 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         page = page.child(approve_box(s, k));
     }
     page.child(body.key(if p.tab == PrTab::Overview { "pr-overview" } else { "pr-changes" }))
+}
+
+fn outbox_panel(p: &PrView, k: &'static Kit) -> El {
+    let c = &k.c;
+    let queue = &p.outbox;
+    let mut list = col().w_full().gap(6.0).px(16.0).pb(8.0).max_h(180.0).scroll(ScrollSpec::default());
+    if queue.unavailable {
+        list = list.child(label("GitHub outbox unavailable. Showing last known state.", k.ty.small, c.danger.icon));
+    }
+    let mut active = queue.snapshot.operations.iter().filter(|op| op.active()).peekable();
+    if active.peek().is_none() && !queue.unavailable {
+        list = list.child(label("No pending GitHub writes", k.ty.small, c.text_muted));
+    }
+    for op in active {
+        let id = op.command.operation_id.clone();
+        let action = &op.command.action;
+        let status = match op.status.as_str() {
+            "queued" => "Queued",
+            "inflight" => "Sending",
+            "retry-failed" => "Failed",
+            "uncertain" => "Delivery uncertain · Check GitHub before posting again",
+            other => other,
+        };
+        let mut line = row().w_full().gap(8.0).items_center()
+            .child(label(format!("{} · {status} · Attempts {}", action.kind.replace('-', " "), op.attempts), k.ty.small_medium, c.text_strong));
+        if let Some(body) = &action.body {
+            line = line.child(label(body.lines().next().unwrap_or_default().to_owned(), k.ty.small, c.text_muted).truncate());
+        }
+        line = line.child(spacer());
+        if queue.retrying.as_ref() == Some(&id) {
+            line = line.child(Spinner::new().size(12.0).build(k));
+        } else if queue.retrying.is_none() && op.can_retry() {
+            line = line.child(Button::new("Retry").control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.retry_outbox(id.clone())).build(k));
+        }
+        list = list.child(line.key(op.command.operation_id.clone()));
+        if let Some(error) = &op.error {
+            list = list.child(label(error.message.clone(), k.ty.small, c.danger.icon).wrap());
+        }
+    }
+    list.scroll_bar(k).key("github-outbox")
 }
 
 fn toggle_approve(s: &mut State) {
@@ -81,7 +126,7 @@ fn approve_box(s: &State, k: &'static Kit) -> El {
         card(k)
             .w_full()
             .on_key_preview(esc_closes)
-            .child(label("Approve this pull request", k.ty.small_medium, c.text_muted))
+            .child(label(if p.drafts.is_empty() { "Approve this pull request".into() } else { format!("Approve and publish all {} drafts", p.drafts.len()) }, k.ty.small_medium, c.text_muted))
             .child(area)
             .child(
                 row()
@@ -124,6 +169,14 @@ fn header(s: &State, k: &'static Kit) -> El {
         .child(Button::new("GitHub").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |_: &mut State| open_external(&url)).build(k))
         // "Refreshing…" while cached data is on screen and its refetch is out.
         .child(Button::new(if p.stale != 0 { "Refreshing…" } else { "Refresh" }).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘R").on_press(|s: &mut State| s.refresh_pr()).build(k));
+    if !p.drafts.is_empty() {
+        let title = if p.sending_review { "Sending review…".to_owned() } else { format!("Review drafts ({})", p.drafts.len()) };
+        line1 = line1.child(Button::new(title).variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+            .on_press(|s: &mut State| if let Some(p) = &mut s.pr {
+                p.tab = PrTab::Overview;
+                p.approve_open = false;
+            }).build(k));
+    }
     let approved = if p.optimistic_approved {
         Some("APPROVED".to_owned())
     } else {
@@ -170,7 +223,7 @@ fn header(s: &State, k: &'static Kit) -> El {
     if let Some(core) = core {
         let (a, d) = p.diff.files().iter().fold((0, 0), |(a, d), f| (a + f.additions(), d + f.deletions()));
         line2 = line2
-            .child(label(format!("{} files", p.file_count), k.ty.small, c.text_faint))
+            .child(label(format!("{} {}", p.file_count, if p.file_count == 1 { "file" } else { "files" }), k.ty.small, c.text_faint))
             .child(label(format!("+{a}"), k.ty.small, c.success.icon))
             .child(label(format!("−{d}"), k.ty.small, c.danger.icon))
             .child(label(format!("{} commits", core.commits.len()), k.ty.small, c.text_faint));
@@ -191,7 +244,17 @@ fn header(s: &State, k: &'static Kit) -> El {
             }
         })
         .build(k);
-    col().w_full().px(16.0).pt(8.0).pb(8.0).gap(6.0).child(line1).child(line2).child(tabs)
+    let count = p.outbox.snapshot.operations.iter().filter(|op| op.active()).count();
+    let title = if p.outbox.unavailable { "GitHub outbox unavailable".into() } else { format!("GitHub outbox ({count})") };
+    let outbox = Button::new(title).variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+        .on_press(|s: &mut State| {
+            if let Some(p) = s.pr.as_mut() {
+                p.outbox.open = !p.outbox.open;
+                if p.outbox.open { s.refresh_outbox(); }
+            }
+        }).build(k);
+    let navigation = row().w_full().items_center().child(tabs).child(spacer()).child(outbox);
+    col().w_full().px(16.0).pt(8.0).pb(8.0).gap(6.0).child(line1).child(line2).child(navigation)
 }
 
 fn check_summary(p: &PrView) -> Option<(usize, usize, &'static str)> {
@@ -253,13 +316,17 @@ fn changes(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .syntax_theme(crate::ui::syntax(k))
         .key("diff")
         .fold_row(FoldRow::LineInfo)
+        .header_actions(move |s: &State, i| super::review::header(pr(s), k, i))
         .scroll_bar(true)
         .annotation(move |s: &State, a: &Annotation| annotation(s, k, a))
         // Collapse and expand a file at once, both ways: the virtualized rows faded out in
         // place and the files below jumped afterwards.
         .on_file_toggle(|_: &mut State, _, _, tx: &mut Tx| tx.instant())
         .on_comment(|s: &mut State, range: LineRange, tx: &mut Tx| open_composer(s, range, String::new(), tx))
-        .on_select(|s: &mut State, sel, _| {
+        .on_select(|s: &mut State, sel, tx| {
+            if (tx.mods().cmd || tx.mods().ctrl) && let Some(range) = sel {
+                super::source::open_line(s, range);
+            }
             if let Some(p) = s.pr.as_mut() {
                 p.selection = sel;
                 p.sync_annotations();
@@ -276,10 +343,19 @@ fn changes(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
     if p.find.is_some() && p.mode == ViewMode::Original {
         content = content.child(find_bar(s, k));
     }
-    content = content.child(diff.grow(1.0).min_h(0.0));
+    if p.tracking() {
+        content = content.child(super::review::filters(p, k));
+    }
+    content = if p.tracking() && p.file_count == 0 {
+        content.child(centered(k, match p.progress.filter {
+            crate::progress::Filter::Remaining => "All changes reviewed",
+            crate::progress::Filter::Reviewed => "Mark a file or select a line to review a hunk",
+            crate::progress::Filter::All => "No changed files",
+        }, false))
+    } else { content.child(diff.grow(1.0).min_h(0.0)) };
     let mut body = row().w_full().grow(1.0).min_h(0.0);
     if p.show_tree {
-        body = body.child(file_tree(s, k));
+        body = body.child(if p.tracking() && p.progress.comments { super::review::comments(p, k) } else { file_tree(s, k) });
     }
     body = body.child(content);
     col().w_full().grow(1.0).min_h(0.0).child(toolbar.key("changes-toolbar")).child(body.key("changes-body"))
@@ -360,13 +436,13 @@ fn changes_toolbar(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .shortcut("⇧⌘C")
         .on_press(toggle_comments)
         .build(k);
-    let controls = row().key("changes-bar").w_full().px(12.0).py(6.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(tree).child(scope).child(mode).child(layout).child(comments);
+    let controls = row().key("changes-bar").w_full().flex_wrap().px(12.0).py(6.0).gap(8.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(tree).child(scope).child(mode).child(layout).child(comments);
     let threads = p.threads().iter().filter(|thread| thread.line.is_some() && thread.is_resolved != Some(true)).count();
     let ai = p.ai_annotations().len();
     if threads + ai == 0 {
         return controls;
     }
-    let mut bar = row().w_full().px(12.0).py(4.0).gap(6.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
+    let mut bar = row().w_full().flex_wrap().px(12.0).py(4.0).gap(6.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak);
     let mut counts = Vec::new();
     if threads > 0 {
         let hidden = if p.show_comments { "" } else { " (hidden)" };
@@ -571,7 +647,7 @@ fn file_tree(s: &State, k: &'static Kit) -> El {
     let p = pr(s);
     let filter = rune_kit::TextInput::new(&p.file_filter)
         .width(None)
-        .placeholder("Filter files  ⇧⌘F")
+        .placeholder("Filter files  ⌥⌘F")
         .clear_button()
         .clear_button_label("Clear file filter")
         .on_action(|s: &mut State, tx| {
@@ -608,6 +684,8 @@ fn file_tree(s: &State, k: &'static Kit) -> El {
             }
         })
         .build(k).key("file-filter");
+    let reviewed = p.progress.complete.clone();
+    let tracking = p.tracking();
     let tree = Tree::new(
         |s: &State| match s.pr.as_ref() {
             Some(p) => &p.files,
@@ -628,7 +706,9 @@ fn file_tree(s: &State, k: &'static Kit) -> El {
                     'D' => k.c.danger.icon,
                     _ => k.c.warning.icon,
                 };
-                item.changes(ch.added, ch.removed).trailing(label(ch.status.to_string(), k.ty.text_xsmall_medium, color).key("status").w(10.0))
+                let marker = if !tracking { ch.status } else if reviewed.contains(&n.path) { '✓' } else { '●' };
+                let tint = match marker { '✓' => k.c.success.icon, '●' => k.c.warning.icon, _ => color };
+                item.changes(ch.added, ch.removed).trailing(label(marker.to_string(), k.ty.text_xsmall_medium, tint).key("status").w(12.0))
             }
             None => item,
         }
@@ -660,7 +740,7 @@ fn file_tree(s: &State, k: &'static Kit) -> El {
         .min_h(0.0)
         .py(6.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], c.border_weak)
-        .child(col().w_full().px(10.0).pb(6.0).gap(6.0).child(filter).child(label(count, k.ty.small_medium, c.text_muted)))
+        .child(col().w_full().px(10.0).pb(6.0).gap(6.0).child(if tracking { super::review::navigation(p, k) } else { rune::el() }).child(filter).child(label(count, k.ty.small_medium, c.text_muted)))
         .child(tree)
 }
 
@@ -672,7 +752,9 @@ pub fn jump_to(s: &mut State, path: &str, line: u32, tx: &mut Tx) {
         s.set_mode(crate::state::ViewMode::Original);
     }
     let Some(p) = s.pr.as_mut() else { return };
+    p.source = None;
     p.tab = crate::state::PrTab::Changes;
+    p.review_filter(crate::progress::Filter::All);
     if let Some(fi) = p.diff.file_index(path) {
         p.diff.set_collapsed(fi, false);
         if line > 0 {
@@ -687,10 +769,19 @@ pub fn open_composer(s: &mut State, range: LineRange, body: String, tx: &mut Tx)
     s.keep_tab();
     let Some(p) = s.pr.as_mut() else { return };
     let Some(path) = p.diff.files().get(range.file).map(|f| f.path().to_owned()) else { return };
+    if p.incremental() && (range.start.side == Side::Old || range.end.side == Side::Old
+        || !p.progress.has_head_line(&path, range.start.line) || !p.progress.has_head_line(&path, range.end.line)) {
+        crate::state::flash(p, "This line is outside the current GitHub diff. Choose All to comment on the original change.");
+        return;
+    }
+    if p.composer.as_ref().is_some_and(|c| !c.edit.text.trim().is_empty()) {
+        p.notice = Some((false, "Save or cancel the open comment first.".into()));
+        return;
+    }
     let mut edit = TextEdit::new(body.clone());
     edit.set_caret(body.len());
     edit.focused = true;
-    p.composer = Some(Composer { range, path, edit });
+    p.composer = Some(Composer { range, path, edit, draft_index: None });
     // The composer opens under lines already on screen: don't move the view.
     p.sync_annotations();
     let _ = tx;
@@ -708,13 +799,15 @@ fn annotation(s: &State, k: &'static Kit, a: &Annotation) -> El {
         inline_ask(s, k)
     } else if a.id == "composer" {
         composer(s, k)
+    } else if let Some(i) = a.id.strip_prefix("draft:").and_then(|x| x.parse().ok()) {
+        draft_card(p, k, i, Some(a.file))
     } else if let Some(id) = a.id.strip_prefix("gh:").and_then(|x| x.parse::<u64>().ok()) {
         match p.comment(id) {
             Some(root) => thread(s, k, root),
             None => rune::el(),
         }
     } else if let Some(pc) = a.id.strip_prefix("pending:").and_then(|x| x.parse::<u64>().ok()).and_then(|id| p.pending.iter().find(|pc| pc.id == id)) {
-        card(k).child(pending_block(k, pc))
+        card(k).child(pending_block(k, p, pc))
     } else if let Some(ai) = p.ai_annotation(&a.id) {
         ai_card(k, ai, a.file)
     } else {
@@ -733,7 +826,7 @@ fn selection_actions(s: &State, k: &'static Kit) -> El {
     let c = &k.c;
     let Some(sel) = pr(s).selection else { return rune::el() };
     row()
-        .key("sel-actions")
+        .key("sel-actions").flex_wrap()
         .gap(6.0)
         .px(6.0)
         .py(4.0)
@@ -742,6 +835,7 @@ fn selection_actions(s: &State, k: &'static Kit) -> El {
         .fill(c.surface_raised_base)
         .border(1.0, c.border_weak)
         .child(label(lines_label(&sel), k.ty.small, c.text_faint).px(4.0))
+        .child(super::review::hunk(pr(s), k, sel))
         .child(
             Button::new("Comment")
                 .variant(ButtonVariant::Neutral)
@@ -859,6 +953,40 @@ fn inline_ask(s: &State, k: &'static Kit) -> El {
     card_
 }
 
+fn draft_card(p: &PrView, k: &'static Kit, i: usize, file: Option<usize>) -> El {
+    let Some(d) = p.drafts.get(i) else { return rune::el() };
+    let stale = p.head_sha().is_some_and(|head| d.head != head);
+    let status = if stale { "Older revision" } else { "Draft" };
+    let side = if d.left { "old" } else { "new" };
+    let title = format!("{status} · {} · {side} {}", d.path, lines_label(&d.range(0)));
+    let body = d.body.clone();
+    let mut actions = row().gap(6.0).items_center()
+        .child(label(title, k.ty.small_medium, k.c.text_muted).truncate().grow(1.0))
+        .child(Button::new("Copy").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(body.clone())).build(k));
+    if !p.sending_review && !p.composer.as_ref().is_some_and(|c| c.draft_index.is_some()) {
+        let visible = p.tracking() && !stale && !(p.incremental() && d.left);
+        if visible && let Some(file) = file.or_else(|| p.diff.file_index(&d.path)) && p.composer.is_none() {
+            let range = d.range(file);
+            let text = d.body.clone();
+            actions = actions.child(Button::new("Edit").variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(p) = &mut s.pr && p.tab == PrTab::Overview {
+                        p.tab = PrTab::Changes;
+                        p.diff.set_collapsed(file, false);
+                        p.diff.scroll_to_line(file, range.end, tx);
+                    }
+                    open_composer(s, range, text.clone(), tx);
+                    if let Some(c) = s.pr.as_mut().and_then(|p| p.composer.as_mut()) { c.draft_index = Some(i) }
+                }).build(k));
+        }
+        actions = actions.child(Button::new("Discard").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.discard_draft(i)).build(k));
+    }
+    card(k).key(format!("review-draft-{i}")).child(actions)
+        .child(crate::ui::md_pr(d.body.clone()).selectable(true).build(k))
+}
+
 fn composer(s: &State, k: &'static Kit) -> El {
     let c = &k.c;
     let p = pr(s);
@@ -866,29 +994,46 @@ fn composer(s: &State, k: &'static Kit) -> El {
     let (a, b) = (comp.range.start.line.min(comp.range.end.line), comp.range.start.line.max(comp.range.end.line));
     let lines = if a == b { format!("line {a}") } else { format!("lines {a}–{b}") };
     let area = TextArea::new(&comp.edit).width(None)
-        .placeholder("Leave a comment (Markdown). ⌘↵ to submit")
+        .placeholder(if comp.draft_index.is_some() { "Edit draft. ⌘↵ to save" } else { "Leave a comment (Markdown). ⌘↵ to post now" })
         .auto_grow(3, 14)
         .on_edit(|s: &mut State| composer_edit(s))
         .on_submit(|s: &mut State, _| s.submit_composer())
         .build(k)
         .key("composer-area");
-    card(k)
-        .key("composer")
-        .on_key_preview(esc_closes)
+    let mut actions = row().gap(8.0).flex_wrap();
+    let full = p.tracking() && !(p.incremental() && comp.range.end.side == Side::Old);
+    if full && comp.range.start.side == Side::New && comp.range.end.side == Side::New {
+        actions = actions.child(Button::new("Suggest change").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+            .on_press(|s: &mut State| {
+                let Some(p) = &mut s.pr else { return };
+                let Some(c) = &mut p.composer else { return };
+                let Some(block) = p.diff.files().get(c.range.file).and_then(|f| crate::drafts::suggestion(f, c.range)) else {
+                    p.notice = Some((false, "Select contiguous lines in the new code.".into()));
+                    return;
+                };
+                c.edit.set_caret(c.edit.text.len());
+                if !c.edit.text.is_empty() { c.edit.insert("\n\n") }
+                c.edit.insert(&block);
+                c.edit.set_caret(c.edit.text.rfind('\n').unwrap_or(c.edit.text.len()));
+                c.edit.focused = true;
+            }).build(k));
+    }
+    actions = actions.child(spacer()).child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+        .on_press(|s: &mut State| if let Some(p) = &mut s.pr {
+            p.composer = None;
+            p.sync_annotations();
+        }).build(k));
+    if full && !p.sending_review {
+        actions = actions.child(Button::new("Save draft").variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+            .on_press(State::save_draft).build(k));
+    }
+    if comp.draft_index.is_none() {
+        actions = actions.child(Button::new("Post now").variant(ButtonVariant::Submit).control_size(ControlSize::Small)
+            .on_press(State::submit_composer).build(k));
+    }
+    card(k).key("composer").on_key_preview(esc_closes)
         .child(label(format!("Comment on {} {lines}", comp.path), k.ty.small_medium, c.text_muted))
-        .child(area)
-        .child(
-            row()
-                .gap(8.0)
-                .child(spacer())
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(|s: &mut State| {
-                    if let Some(p) = s.pr.as_mut() {
-                        p.composer = None;
-                        p.sync_annotations();
-                    }
-                }).build(k))
-                .child(Button::new("Comment").variant(ButtonVariant::Submit).control_size(ControlSize::Small).on_press(|s: &mut State| s.submit_composer()).build(k)),
-        )
+        .child(area).child(actions)
 }
 
 /// A single Esc closes the inline box it's typed in (the text field would otherwise only blur).
@@ -927,10 +1072,13 @@ fn comment_block(k: &Kit, author: &str, when: &str, body: &str) -> El {
 
 /// A comment you posted that GitHub hasn't returned yet: dimmed while sending; on failure, the
 /// error with Retry, Edit and Discard.
-fn pending_block(k: &'static Kit, pc: &crate::state::PendingComment) -> El {
+fn pending_block(k: &'static Kit, p: &PrView, pc: &crate::state::PendingComment) -> El {
     let c = &k.c;
     let id = pc.id;
+    let operation = p.outbox.snapshot.find(&pc.op);
     let status = match (&pc.error, pc.sent_at) {
+        (Some(_), _) if operation.is_some_and(|op| matches!(op.status.as_str(), "queued" | "inflight" | "uncertain")) =>
+            label("Delivery unconfirmed", k.ty.small, c.text_muted),
         (Some(_), _) => label("Not sent", k.ty.small, c.danger.icon),
         (None, None) => row().gap(6.0).items_center().child(Spinner::new().size(10.0).build(k)).child(label("Sending…", k.ty.small, c.text_faint)),
         (None, Some(_)) => label("just now", k.ty.small, c.text_faint),
@@ -942,7 +1090,11 @@ fn pending_block(k: &'static Kit, pc: &crate::state::PendingComment) -> El {
         .child(row().gap(8.0).items_center().child(label(pc.author.clone(), k.ty.ui_medium, c.text_strong)).child(status))
         .child(crate::ui::md_pr(pc.body.clone()).selectable(true).build(k));
     if let Some(e) = &pc.error {
-        block = block.child(label(e.clone(), k.ty.small, c.danger.icon).wrap()).child(
+        block = block.child(label(e.clone(), k.ty.small, c.danger.icon).wrap());
+        if operation.is_some_and(|op| !op.can_retry()) {
+            return block;
+        }
+        block = block.child(
             row()
                 .gap(6.0)
                 .child(Button::new("Retry").variant(ButtonVariant::Neutral).control_size(ControlSize::Small).on_press(move |s: &mut State| s.send_pending(id)).build(k))
@@ -968,7 +1120,7 @@ fn thread(s: &State, k: &'static Kit, root: &PrComment) -> El {
         cardel = cardel.child(rune_kit::Divider::horizontal().build(k)).child(comment_block(k, &r.user.login, &r.created_at, &r.body));
     }
     for pc in p.pending_for(|t| matches!(t, crate::state::PendingTarget::Reply(r) if *r == root.id)) {
-        cardel = cardel.child(rune_kit::Divider::horizontal().build(k)).child(pending_block(k, pc));
+        cardel = cardel.child(rune_kit::Divider::horizontal().build(k)).child(pending_block(k, p, pc));
     }
     let id = root.id;
     let replying = p.reply.as_ref().is_some_and(|(r, _)| *r == id);
@@ -1040,10 +1192,11 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
         Severity::Critical => (c.danger.border, BadgeVariant::Danger),
     };
     let id = ai.id.clone();
-    let id2 = ai.id.clone();
+    let draft_body = format!("`{}:{}`\n\n{}", ai.file, ai.line, ai.message.trim());
+    let draft_id = ai.id.clone();
     let line = ai.line;
     // The posted comment says where it points, so it still reads right once the code moves.
-    let msg = format!("`{}:{}`\n\n{}", ai.file, ai.line, ai.message.trim());
+    let msg = draft_body.clone();
     let for_agent = ai.for_agent();
     card(k)
         .key(format!("ai-{}", ai.id))
@@ -1058,7 +1211,7 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
         .child(crate::ui::md_pr(ai.message.clone()).selectable(true).build(k))
         .child(
             row()
-                .gap(6.0)
+                .gap(6.0).flex_wrap()
                 .child(spacer())
                 .child(Button::new("Dismiss").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut State| {
                     if let Some(p) = s.pr.as_mut() {
@@ -1073,14 +1226,33 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
                     }
                 }).build(k))
                 .child(
+                    Button::new("Add to review").variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            let Some(p) = s.pr.as_mut() else { return };
+                            if !p.tracking() {
+                                p.notice = Some((false, "Switch to the full original diff to add a finding.".into()));
+                                return;
+                            }
+                            if p.composer.is_some() || p.sending_review {
+                                p.notice = Some((false, "Finish the open comment or review first.".into()));
+                                return;
+                            }
+                            let at = rune_kit::diff::LineRef::new(Side::New, line);
+                            let count = p.drafts.len();
+                            open_composer(s, LineRange::line(file, at), draft_body.clone(), tx);
+                            s.save_draft();
+                            if let Some(p) = &mut s.pr && p.drafts.len() > count {
+                                p.hidden_ai.push(draft_id.clone());
+                                p.sync_annotations();
+                            }
+                        }).build(k),
+                )
+                .child(
                     Button::new("Post as comment")
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                             let at = rune_kit::diff::LineRef::new(Side::New, line);
-                            if let Some(p) = s.pr.as_mut() {
-                                p.hidden_ai.push(id2.clone());
-                            }
                             open_composer(s, LineRange::line(file, at), msg.clone(), tx);
                         })
                         .build(k),
@@ -1118,9 +1290,17 @@ fn overview(s: &State, k: &'static Kit) -> El {
     }
     page = page.child(desc);
 
+    if !p.drafts.is_empty() {
+        let mut drafts = section(k, "Local drafts · all will be published with your review");
+        for i in 0..p.drafts.len() {
+            drafts = drafts.child(draft_card(p, k, i, None));
+        }
+        page = page.child(drafts);
+    }
+
     // Review / approve
     let review = TextArea::new(&p.review_body).width(None)
-        .placeholder("Review summary (optional for approval)")
+        .placeholder(if p.drafts.is_empty() { "Review summary (optional for approval)" } else { "Summary required only for requesting changes" })
         .auto_grow(3, 12)
         .on_edit(|s: &mut State| match s.pr.as_mut() {
             Some(p) => &mut p.review_body,
@@ -1249,7 +1429,7 @@ fn overview(s: &State, k: &'static Kit) -> El {
                 conv = conv.child(card(k).child(comment_block(k, &ic.user.login, &ic.created_at, &crate::util::github_assets(&ic.body, s.api_base()))));
             }
             for pc in p.pending_for(|t| matches!(t, crate::state::PendingTarget::Issue)) {
-                conv = conv.child(card(k).child(pending_block(k, pc)));
+                conv = conv.child(card(k).child(pending_block(k, p, pc)));
             }
         }
         Load::Failed(e) => conv = conv.child(Callout::danger().title("Could not load comments").description(e.clone()).build(k)),
