@@ -46,11 +46,15 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
   approval markers. Open any PR by pasting its URL. `AI ▸` on a row starts an AI review in the
   background without opening the PR; the row then shows `AI …` and `AI <findings>` (`AI ↻`
   retries a failed one).
-* **Inbox** (`⌘3`) lists each PR once with all its reasons for attention. It tracks
+* **Sidebar** opens on **Inbox** by default. Switch to **Pull requests** for Review, Mine
+  and All. Switching keeps the current PR open and the app remembers the view across launches.
+* **Inbox** groups PRs into collapsible sections. Each PR appears once. Hover for all
+  its reasons for attention. It tracks
   review requests, updates since a local review, unread human feedback, completed AI reviews,
   and your approved PRs with green CI. Check merge restrictions in Overview.
-  Use `J`/`K` and Enter to open a PR, `E` to mark it done or restore it, and `D` to switch
-  lists. Done is local. New activity brings the PR back.
+  Press `⌘3` to focus Inbox, then `J`/`K` and Enter to open a PR, `E` to mark it done or
+  restore it, and `D` to switch between Active and Done. Esc returns focus to the main pane.
+  Done is local. New activity brings the PR back.
 * **PR overview:**
   * description (Markdown), labels, checks, reviews and conversation, with commenting;
   * submit a review (comment, request changes, approve);

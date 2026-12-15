@@ -315,6 +315,7 @@ fn on_watch(
         load_ai_statuses(s, urls, false);
         s.prs = Load::Ready(list.prs);
         s.prs_version += 1;
+        if !s.settings.pull_requests_sidebar { crate::ui::inbox::load_reviews(s); }
         s.persist_soon();
         for p in &new_requests {
             if s.settings.notify.review_requests {
@@ -338,6 +339,7 @@ fn on_watch(
     }
     if let Ok(f) = feed {
         s.desktop.unread = f.unread_count;
+        if !s.settings.pull_requests_sidebar { s.load_feed(false); }
         let fresh = new_feed_items(&mut s.desktop.feed_seen, f.items, seeded, me.as_deref());
         if s.settings.notify.comments {
             match fresh.len() {

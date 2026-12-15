@@ -137,7 +137,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = match s.page {
         _ if booting.is_some() => boot_pane(s, k, booting.unwrap_or_default()),
         Page::Pr if s.pr.is_some() => pr::view(s, k, &mut layer),
-        Page::Inbox => inbox::view(s, k),
         Page::Feed => feed::view(s, k),
         Page::Settings => settings::view(s, k),
         _ => home(s, k),
@@ -148,7 +147,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .ready()
             .map(|c| format!("{}/{} #{}", c.info.owner, c.info.repo, c.info.number()))
             .unwrap_or_else(|| pr.url.trim_start_matches("https://github.com/").to_owned()),
-        (Page::Inbox, _) => "Inbox".into(),
         (Page::Feed, _) => "Comment feed".into(),
         (Page::Settings, _) => "Settings".into(),
         _ => "Better Review".into(),
@@ -201,7 +199,7 @@ fn shortcuts_sheet(s: &State, k: &'static Kit, layer: &mut Vec<El>) {
     let quick = crate::settings::shortcut_label(s.settings.quick_open_shortcut());
     let groups: [(&str, Vec<(String, &str)>); 4] = [
         ("Window", vec![
-            ("⌘3".into(), "Inbox · J/K move, Enter open, E done, D toggle Done"),
+            ("⌘3".into(), "Focus Inbox · J/K move, Enter open, E done, D switch"),
             ("⌘K".into(), "Open a pull request"),
             (quick, "Quick open from anywhere"),
             ("⌘B".into(), "Show / hide the PR list"),
@@ -357,6 +355,7 @@ fn sidebar_version(s: &State) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (s.prs_version, s.list_filter as u8, s.page as u8, s.prs_refreshing, s.pr.as_ref().map(|p| p.url.as_str())).hash(&mut h);
     (s.desktop.version, s.desktop.unread, matches!(s.prs, Load::Loading), s.feed.ready().map(|f| f.unread_count)).hash(&mut h);
+    (s.settings.pull_requests_sidebar, s.inbox.version, &s.user).hash(&mut h);
     edit_hash(&s.pr_query, &mut h);
     edit_hash(&s.url_input, &mut h);
     (s.settings.theme().id, s.settings.appearance(), &s.settings.code_theme).hash(&mut h);
@@ -430,58 +429,9 @@ fn home(s: &State, k: &Kit) -> El {
 
 const ROW_H: f32 = 58.0;
 
-fn sidebar(s: &State, k: &'static Kit) -> El {
+fn pull_request_list(s: &State, k: &'static Kit) -> El {
     let c = &k.c;
-    let nav = |name: &str, page: Page, badge: Option<String>| {
-        let active = s.page == page || (page == Page::Home && s.page == Page::Pr);
-        let mut r = row()
-            .key(format!("nav-{name}"))
-            .w_full()
-            .h(30.0)
-            .px(10.0)
-            .radius(k.radius.sm)
-            .items_center()
-            .gap(8.0)
-            .role("button")
-            .focusable(true)
-            .fill(if active { c.surface_raised_base } else { Color::TRANSPARENT })
-            .child(label(name, k.ty.ui_medium, if active { c.text_strong } else { c.text_base }).grow(1.0));
-        if let Some(b) = badge {
-            r = r.child(Badge::new(b).variant(BadgeVariant::Accent).build(k));
-        }
-        r.on_press(move |s: &mut State| {
-            s.page = page;
-            if page == Page::Settings {
-                open_settings(s);
-            }
-            if page == Page::Inbox {
-                inbox::enter(s);
-            }
-            if page == Page::Feed && !matches!(s.feed, Load::Ready(_)) {
-                s.load_feed(false);
-            }
-        })
-    };
-    let unread = Some(s.feed.ready().map(|f| f.unread_count).unwrap_or(0).max(s.desktop.unread)).filter(|n| *n > 0).map(|n| n.to_string());
-    let filter = SegmentedControl::new(&["Review", "Mine", "All"], Some(s.list_filter as usize))
-        .width(None)
-        .on_pick(|s: &mut State, i, _| {
-            s.list_filter = [ListFilter::Requested, ListFilter::Mine, ListFilter::All][i];
-        })
-        .build(k);
-    let search = TextInput::new(&s.pr_query).width(None).placeholder("Filter pull requests").on_edit(|s: &mut State| &mut s.pr_query).build(k);
-    let url = TextInput::new(&s.url_input).width(None)
-        .placeholder("Open PR by URL…")
-        .on_edit(|s: &mut State| &mut s.url_input)
-        .on_submit(|s: &mut State, _| {
-            let url = s.url_input.text.trim().to_owned();
-            if !url.is_empty() {
-                s.url_input = rune::TextEdit::new("");
-                s.open_pr(url);
-            }
-        })
-        .build(k);
-    let list: El = match &s.prs {
+    match &s.prs {
         Load::Ready(_) => {
             let n = s.visible_prs().len();
             if n == 0 {
@@ -500,11 +450,67 @@ fn sidebar(s: &State, k: &'static Kit) -> El {
         }
         Load::Loading | Load::Idle => row().padding(16.0).gap(8.0).child(Spinner::new().build(k)).child(label("Loading", k.ty.ui, c.text_muted)),
         Load::Failed(e) => col().padding(12.0).child(Callout::danger().title("Could not load pull requests").description(e.clone()).build(k)),
+    }
+}
+
+fn sidebar(s: &State, k: &'static Kit) -> El {
+    let c = &k.c;
+    let nav = |name: &str, page: Page, badge: Option<String>| {
+        let active = s.page == page;
+        let mut r = row()
+            .key(format!("nav-{name}"))
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .radius(k.radius.sm)
+            .items_center()
+            .gap(8.0)
+            .role("button")
+            .focusable(true)
+            .fill(if active { c.surface_raised_base } else { Color::TRANSPARENT })
+            .child(label(name, k.ty.ui_medium, if active { c.text_strong } else { c.text_base }).grow(1.0));
+        if let Some(b) = badge {
+            r = r.child(Badge::new(b).variant(BadgeVariant::Accent).build(k));
+        }
+        r.on_press(move |s: &mut State| {
+            if page == Page::Settings { open_settings(s); } else { s.page = page; }
+            if page == Page::Feed && !matches!(s.feed, Load::Ready(_)) {
+                s.load_feed(false);
+            }
+        })
     };
+    let unread = Some(s.feed.ready().map(|f| f.unread_count).unwrap_or(0).max(s.desktop.unread)).filter(|n| *n > 0).map(|n| n.to_string());
+    let mode = SegmentedControl::new(&["Inbox", "Pull requests"], Some(s.settings.pull_requests_sidebar as usize))
+        .width(None)
+        .on_pick(|s: &mut State, i, tx| inbox::set_mode(s, i == 1, tx))
+        .build(k);
+    let (filter, list) = if s.settings.pull_requests_sidebar {
+        let filter = SegmentedControl::new(&["Review", "Mine", "All"], Some(s.list_filter as usize))
+            .width(None)
+            .on_pick(|s: &mut State, i, _| {
+                s.list_filter = [ListFilter::Requested, ListFilter::Mine, ListFilter::All][i];
+            })
+            .build(k);
+        (filter, pull_request_list(s, k))
+    } else {
+        (inbox::filter(s, k), inbox::view(s, k))
+    };
+    let search = TextInput::new(&s.pr_query).width(None).placeholder("Filter pull requests").on_edit(|s: &mut State| &mut s.pr_query).build(k);
+    let url = TextInput::new(&s.url_input).width(None)
+        .placeholder("Open PR by URL…")
+        .on_edit(|s: &mut State| &mut s.url_input)
+        .on_submit(|s: &mut State, _| {
+            let url = s.url_input.text.trim().to_owned();
+            if !url.is_empty() {
+                s.url_input = rune::TextEdit::new("");
+                s.open_pr(url);
+            }
+        })
+        .build(k);
     let refresh = Button::new(if s.prs_refreshing { "Refreshing…" } else { "Refresh" })
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .on_press(|s: &mut State| s.load_prs(true))
+        .on_press(|s: &mut State| if s.settings.pull_requests_sidebar { s.load_prs(true) } else { inbox::refresh(s) })
         .build(k);
     col()
         .key("sidebar")
@@ -514,13 +520,12 @@ fn sidebar(s: &State, k: &'static Kit) -> El {
         .gap(8.0)
         .px(8.0)
         .pb(8.0)
-        .child(nav("Pull requests", Page::Home, None))
-        .child(nav("Inbox", Page::Inbox, None))
-        .child(nav("Comment feed", Page::Feed, unread))
+        .child(mode)
         .child(url)
         .child(row().w_full().gap(6.0).items_center().child(filter.grow(1.0)).child(refresh))
         .child(search)
-        .child(list)
+        .child(list.grow(1.0).min_h(0.0))
+        .child(nav("Comment feed", Page::Feed, unread))
         .child(update_pill(s, k))
         .child(nav("Settings", Page::Settings, None))
 }
@@ -737,8 +742,7 @@ fn tab_step(ev: &KeyEvent, tx: &Tx) -> Option<bool> {
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.shortcuts_open && ev.is_command('3') && !ev.mods.shift && !ev.mods.alt {
-        inbox::enter(s);
-        tx.blur();
+        inbox::set_mode(s, false, tx);
         return true;
     }
     // ⌘/ shows the keyboard shortcuts.
@@ -863,8 +867,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('r') {
         match s.page {
             Page::Pr => s.refresh_pr(),
-            Page::Inbox => inbox::refresh(s),
             Page::Feed => s.load_feed(true),
+            Page::Home | Page::Settings if !s.settings.pull_requests_sidebar => inbox::refresh(s),
             Page::Home | Page::Settings => s.load_prs(true),
         }
         return true;
@@ -883,9 +887,6 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if tx.text_focused() {
         return false;
-    }
-    if s.page == Page::Inbox && !s.shortcuts_open && ev.mods == Default::default() {
-        return inbox::key(s, ev, tx);
     }
     // With lines selected: `c` comments, `a` asks the AI, inline under them.
     if s.page == Page::Pr && s.pr.as_ref().is_some_and(|p| p.tab == crate::state::PrTab::Changes && p.selection.is_some()) && ev.mods == Default::default() {

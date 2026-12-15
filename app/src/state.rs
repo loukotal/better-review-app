@@ -44,7 +44,6 @@ pub enum Boot {
 pub enum Page {
     Home,
     Pr,
-    Inbox,
     Feed,
     Settings,
 }
@@ -545,7 +544,7 @@ impl State {
     fn after_boot(&mut self) {
         self.load_prs(false);
         // The feed opened while the server was starting.
-        if matches!(self.feed, Load::Loading) {
+        if !self.settings.pull_requests_sidebar || matches!(self.feed, Load::Loading) {
             self.load_feed(false);
         }
         self.bg("user", |api| api.query::<Login>("user.current", Value::Null), |s, r, _| {
@@ -619,7 +618,7 @@ impl State {
                         let all: Vec<String> = list.prs.iter().map(|p| p.url.clone()).collect();
                         s.prs = Load::Ready(list.prs);
                         s.prs_version += 1;
-                        if s.page == Page::Inbox {
+                        if !s.settings.pull_requests_sidebar {
                             crate::ui::inbox::load_reviews(s);
                         }
                         crate::desktop::load_ai_statuses(s, all, false);
@@ -671,13 +670,7 @@ impl State {
                 ListFilter::Mine => p.is_author,
                 ListFilter::All => true,
             })
-            .filter(|p| {
-                q.is_empty()
-                    || p.title.to_lowercase().contains(&q)
-                    || p.repository.name_with_owner.to_lowercase().contains(&q)
-                    || p.author.login.to_lowercase().contains(&q)
-                    || p.number.to_string() == q.trim_start_matches('#')
-            })
+            .filter(|p| p.matches_query(&q))
             .collect()
     }
 
@@ -2154,6 +2147,7 @@ impl State {
                 api.query::<FeedList>("commentFeed.list", json!({ "unreadOnly": unread, "limit": 300 }))
             },
             |s, r, _| {
+                s.inbox.version += 1;
                 s.feed = match r {
                     Ok(f) => Load::Ready(f),
                     Err(e) => Load::Failed(e),
@@ -2758,5 +2752,16 @@ mod review_revision_tests {
         assert_eq!(render.messages.len(), 3);
         assert_eq!(render.annotations.len(), 1);
         assert_eq!(render.annotations[0].line, 9);
+    }
+}
+
+
+impl SearchedPr {
+    pub fn matches_query(&self, q: &str) -> bool {
+        q.is_empty()
+            || self.title.to_lowercase().contains(q)
+            || self.repository.name_with_owner.to_lowercase().contains(q)
+            || self.author.login.to_lowercase().contains(q)
+            || self.number.to_string() == q.trim_start_matches('#')
     }
 }

@@ -2,7 +2,7 @@
 use std::{collections::HashMap, fs};
 
 use rune::{El, Key, KeyEvent, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
 
 use super::{feed, label, spacer};
 use crate::{
@@ -34,6 +34,9 @@ impl Activity {
 
 #[derive(Default)]
 pub(crate) struct Inbox {
+    pub version: u64,
+    collapsed: std::collections::HashSet<&'static str>,
+    focused: bool,
     done: HashMap<String, Activity>,
     reviewed: HashMap<String, String>,
     generation: u64,
@@ -70,7 +73,6 @@ impl Inbox {
 
 struct Item {
     url: String,
-    title: String,
     meta: String,
     reasons: Vec<&'static str>,
     activity: Activity,
@@ -89,7 +91,13 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
         Some(PreReview::Done { findings, head }) if head.as_ref().is_none_or(|h| h == &pr.head_ref_oid) => Some(*findings),
         _ => None,
     };
-    let activity = Activity { head: pr.head_ref_oid.clone(), requested, ready, ai, comment: reply.map(|r| (r.created_at.clone(), r.id.clone())) };
+    let activity = Activity {
+        head: pr.head_ref_oid.clone(),
+        requested,
+        ready,
+        ai,
+        comment: reply.map(|r| (r.created_at.clone(), r.id.clone())),
+    };
     let done = old.is_some_and(|previous| !activity.newer_than(previous));
     let mut reasons = Vec::new();
     if requested {
@@ -115,7 +123,11 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
     }
     let mut meta = format!("{} #{} · {}", pr.repository.name_with_owner, pr.number, pr.author.login);
     if let Some(r) = reply {
-        meta.push_str(&format!(" · Unread from {} · {}", r.author_login, r.body.lines().next().unwrap_or_default()));
+        meta.push_str(&format!(
+            " · Unread from {} · {}",
+            r.author_login,
+            r.body.lines().next().unwrap_or_default()
+        ));
     }
     if ready {
         meta.push_str(" · Approved · CI passed");
@@ -123,15 +135,44 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
     if let Some(n) = ai {
         meta.push_str(&format!(" · AI findings {n}"));
     }
-    Some(Item { url: pr.url.clone(), title: pr.title.clone(), meta, reasons, activity, done })
+    Some(Item {
+        url: pr.url.clone(),
+        meta,
+        reasons,
+        activity,
+        done,
+    })
+}
+
+const GROUPS: [&str; 5] = ["Needs review", "Updated", "Needs reply", "Ready to merge", "AI finished"];
+
+impl Item {
+    fn group(&self) -> &'static str {
+        if self.done {
+            return "Done";
+        }
+        match self.reasons.first().copied() {
+            Some("Updated since your review" | "New commits") => "Updated",
+            Some(reason) => reason,
+            None => "Done",
+        }
+    }
 }
 
 fn items(s: &State) -> Vec<Item> {
-    let replies = s.feed.ready().zip(s.user.as_deref()).map(|(f, me)| feed::reply_candidates(f, me)).unwrap_or_default();
-    s.prs
+    let query = s.pr_query.text.trim().to_lowercase();
+    let replies = s
+        .feed
+        .ready()
+        .zip(s.user.as_deref())
+        .map(|(f, me)| feed::reply_candidates(f, me))
+        .unwrap_or_default();
+    let rows: Vec<_> = s
+        .prs
         .ready()
         .into_iter()
         .flatten()
+        .filter(|pr| pr.matches_query(&query))
         .filter_map(|pr| {
             classify(
                 pr,
@@ -142,7 +183,17 @@ fn items(s: &State) -> Vec<Item> {
             )
         })
         .filter(|i| i.done == s.inbox.show_done)
-        .collect()
+        .collect();
+    grouped(rows)
+}
+
+fn grouped(mut rows: Vec<Item>) -> Vec<Item> {
+    rows.sort_by_key(|item| GROUPS.iter().position(|g| *g == item.group()));
+    rows
+}
+
+fn visible(s: &State) -> Vec<Item> {
+    items(s).into_iter().filter(|item| !s.inbox.collapsed.contains(item.group())).collect()
 }
 
 // Checkpoints contain full patches. Read once off the UI thread on entry and
@@ -154,21 +205,49 @@ pub(crate) fn load_reviews(s: &mut State) {
     let generation = s.inbox.generation;
     s.bg(
         "inbox.reviews",
-        move |_| urls.into_iter().filter_map(|url| crate::progress::reviewed_head(&url).map(|head| (url, head))).collect(),
+        move |_| {
+            urls.into_iter()
+                .filter_map(|url| crate::progress::reviewed_head(&url).map(|head| (url, head)))
+                .collect()
+        },
         move |s, reviewed, _| {
             if s.inbox.generation != generation {
                 return false;
             }
             s.inbox.reviewed = reviewed;
+            s.inbox.version += 1;
             true
         },
     );
 }
 
-pub(super) fn enter(s: &mut State) {
-    s.page = crate::state::Page::Inbox;
-    load_reviews(s);
-    s.load_feed(false);
+pub(super) fn set_mode(s: &mut State, classic: bool, tx: &mut Tx) {
+    s.sidebar.set_open(true);
+    if s.settings.pull_requests_sidebar != classic {
+        s.settings.pull_requests_sidebar = classic;
+        s.settings.save();
+    }
+    if classic {
+        tx.blur();
+    } else {
+        load_reviews(s);
+        s.load_feed(false);
+        let rows = visible(s);
+        let current = s.pr.as_ref().and_then(|pr| rows.iter().find(|r| r.url == pr.url));
+        select(s, current.or_else(|| rows.get(s.inbox.index(&rows))), tx);
+        tx.focus_when_shown("inbox-list", true);
+    }
+}
+
+pub(super) fn filter(s: &State, k: &'static Kit) -> El {
+    SegmentedControl::new(&["Active", "Done"], Some(s.inbox.show_done as usize))
+        .width(None)
+        .on_pick(|s: &mut State, i, tx| {
+            if s.inbox.show_done != (i == 1) {
+                switch(s, tx);
+            }
+        })
+        .build(k)
 }
 
 pub(super) fn refresh(s: &mut State) {
@@ -177,14 +256,15 @@ pub(super) fn refresh(s: &mut State) {
 }
 
 fn switch(s: &mut State, tx: &mut Tx) {
-    tx.blur();
+    tx.focus("inbox-list", true);
+    s.inbox.version += 1;
     tx.scroll_to_y("inbox-list", 0.0);
     s.inbox.show_done = !s.inbox.show_done;
     s.inbox.selected = None;
 }
 
 fn toggle(s: &mut State, url: &str, tx: &mut Tx) {
-    let mut rows = items(s);
+    let mut rows = visible(s);
     let Some(index) = rows.iter().position(|i| i.url == url) else { return };
     let item = rows.remove(index);
     if item.done {
@@ -197,7 +277,8 @@ fn toggle(s: &mut State, url: &str, tx: &mut Tx) {
 }
 
 fn select(s: &mut State, item: Option<&Item>, tx: &mut Tx) {
-    tx.blur();
+    tx.focus("inbox-list", true);
+    s.inbox.version += 1;
     s.inbox.selected = item.map(|i| i.url.clone());
     if let Some(i) = item {
         tx.scroll_into_view(format!("inbox-{}", i.url));
@@ -209,7 +290,14 @@ fn open(s: &mut State, url: String) {
     s.open_pr(url);
 }
 
-pub(super) fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.inbox.focused || s.shortcuts_open || ev.mods != Default::default() {
+        return false;
+    }
+    if ev.key == Key::Escape {
+        tx.blur();
+        return true;
+    }
     let key = match &ev.key {
         Key::Up => "k",
         Key::Down => "j",
@@ -221,13 +309,16 @@ pub(super) fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         switch(s, tx);
         return true;
     }
-    let rows = items(s);
+    let rows = visible(s);
     let index = s.inbox.index(&rows);
     let Some(item) = rows.get(index) else { return false };
     match key {
         "j" => select(s, rows.get(index + 1).or(Some(item)), tx),
         "k" => select(s, rows.get(index.saturating_sub(1)), tx),
-        "o" => open(s, item.url.clone()),
+        "o" => {
+            tx.blur();
+            open(s, item.url.clone());
+        }
         "e" => toggle(s, &item.url, tx),
         _ => return false,
     }
@@ -237,95 +328,106 @@ pub(super) fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub(super) fn view(s: &State, k: &'static Kit) -> El {
     let c = &k.c;
     let rows = items(s);
-    let selected = s.inbox.index(&rows);
-    let done = s.inbox.show_done;
-    let heading = if done { "Done" } else { "Inbox" };
-    let mut pane = col()
+    let prs: HashMap<_, _> = s.prs.ready().into_iter().flatten().map(|pr| (pr.url.as_str(), pr)).collect();
+    let mut list = col()
+        .key("inbox-list")
         .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(c.bg_base)
-        .child(
-            row()
-                .w_full()
-                .px(16.0)
-                .py(10.0)
-                .gap(8.0)
-                .items_center()
-                .child(label(format!("{heading} · {}", rows.len()), k.ty.body_medium, c.text_strong))
-                .child(spacer())
-                .child(Button::new(if done { "Inbox" } else { "Done" }).on_press_tx(switch).build(k))
-                .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(refresh).build(k)),
-        )
-        .child(label("J/K move   ·   Enter open   ·   E done / restore   ·   D switch list", k.ty.small, c.text_muted).px(16.0).pb(10.0));
-    if let Some(error) = &s.inbox.error {
-        pane = pane.child(label(error.clone(), k.ty.ui, c.danger.icon).px(16.0));
-    }
-    for error in [
-        match &s.prs {
-            Load::Failed(e) => Some(e),
-            _ => None,
-        },
-        match &s.feed {
-            Load::Failed(e) => Some(e),
-            Load::Ready(f) => f.sync_error.as_ref(),
-            _ => None,
-        },
-    ]
-    .into_iter()
-    .flatten()
-    {
-        pane = pane.child(label(error.clone(), k.ty.ui, c.danger.icon).px(16.0));
-    }
-    if s.user.is_none() && s.feed.ready().is_some() {
-        pane = pane.child(label("Waiting for GitHub identity to check replies.", k.ty.small, c.text_muted).px(16.0));
+        .grow(1.)
+        .min_h(0.)
+        .focusable(true)
+        .on_key_preview(key)
+        .on_focus_change(|s: &mut State, focused, _| {
+            s.inbox.focused = focused;
+            s.inbox.version += 1;
+        })
+        .scroll(rune::ScrollSpec::default());
+    let error = s.inbox.error.as_ref().or_else(|| match (&s.prs, &s.feed) {
+        (Load::Failed(e), _) | (_, Load::Failed(e)) => Some(e),
+        (_, Load::Ready(f)) => f.sync_error.as_ref(),
+        _ => None,
+    });
+    if let Some(e) = error {
+        list = list.child(label(e.clone(), k.ty.small, c.danger.icon).wrap().padding(8.));
     }
     if rows.is_empty() {
-        let message = if s.prs.is_loading() || s.feed.is_loading() {
+        let msg = if s.prs.is_loading() || s.feed.is_loading() {
             "Loading…"
-        } else if done {
-            "No open pull requests marked done."
+        } else if !s.pr_query.text.trim().is_empty() {
+            "No matching pull requests"
+        } else if s.inbox.show_done {
+            "No pull requests marked done"
         } else {
-            "No actions to show."
+            "Inbox is clear"
         };
-        return pane.child(label(message, k.ty.ui, c.text_muted).padding(16.0));
+        return list.child(label(msg, k.ty.small, c.text_muted).padding(10.));
     }
-    let mut list = col().key("inbox-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default());
-    for (index, item) in rows.into_iter().enumerate() {
-        let url = item.url;
-        let action_url = url.clone();
-        let reasons = if item.reasons.is_empty() { "Done".into() } else { item.reasons.join("  ·  ") };
+    let mut cursor = None;
+    if s.inbox.focused {
+        let mut shown = rows.iter().filter(|r| !s.inbox.collapsed.contains(r.group()));
+        cursor = shown
+            .clone()
+            .find(|r| Some(&r.url) == s.inbox.selected.as_ref())
+            .or_else(|| shown.next())
+            .map(|r| &r.url);
+    }
+    for section in rows.chunk_by(|a, b| a.group() == b.group()) {
+        let group = section[0].group();
+        let collapsed = s.inbox.collapsed.contains(group);
         list = list.child(
             row()
+                .key(format!("section-{group}"))
+                .w_full()
+                .h(30.)
+                .items_center()
+                .px(8.)
+                .gap(6.)
+                .radius(k.radius.sm)
+                .role("button")
+                .hover_fill(c.surface_hover)
+                .child(label(if collapsed { "▸" } else { "▾" }, k.ty.small, c.text_faint))
+                .child(label(group, k.ty.small_medium, c.text_muted))
+                .child(spacer())
+                .child(label(section.len().to_string(), k.ty.small_medium, c.text_faint))
+                .on_press(move |s: &mut State| {
+                    if !s.inbox.collapsed.remove(group) {
+                        s.inbox.collapsed.insert(group);
+                    }
+                    s.inbox.version += 1;
+                }),
+        );
+        if collapsed {
+            continue;
+        }
+        for item in section {
+            let Some(pr) = prs.get(item.url.as_str()) else { continue };
+            let url = item.url.clone();
+            let action = if item.done { "Restore" } else { "Done" };
+            let mut r = row()
                 .key(format!("inbox-{url}"))
                 .w_full()
-                .px(16.0)
-                .py(10.0)
-                .gap(12.0)
                 .items_center()
-                .fill(if index == selected { c.surface_raised_base } else { c.bg_base })
-                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+                .radius(k.radius.md)
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .role("button")
-                        .hover_fill(c.surface_hover)
-                        .child(label(reasons, k.ty.small_medium, c.icon_accent).wrap())
-                        .child(label(item.title, k.ty.body_medium, c.text_strong).truncate())
-                        .child(label(item.meta, k.ty.small, c.text_muted).truncate())
-                        .on_press(move |s: &mut State| open(s, url.clone())),
+                    super::pr_row(s, k, pr)
+                        .grow(1.)
+                        .min_w(0.)
+                        .help(format!("{} · {}", item.reasons.join(" · "), item.meta)),
                 )
                 .child(
-                    Button::new(if done { "Restore" } else { "Done" })
+                    Button::new(if item.done { "↶" } else { "✓" })
+                        .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut State, tx| toggle(s, &action_url, tx))
+                        .help(action)
+                        .on_press_tx(move |s: &mut State, tx| toggle(s, &url, tx))
                         .build(k),
-                ),
-        );
+                );
+            if cursor == Some(&item.url) {
+                r = r.border(1., c.border_focus);
+            }
+            list = list.child(r);
+        }
     }
-    pane.child(list)
+    list
 }
 
 #[cfg(test)]
@@ -334,7 +436,32 @@ mod tests {
     use crate::types::{CiStatus, FeedList};
 
     fn pr() -> SearchedPr {
-        SearchedPr { url: "pr".into(), head_ref_oid: "new".into(), ..Default::default() }
+        SearchedPr {
+            url: "pr".into(),
+            head_ref_oid: "new".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sidebar_groups_each_pr_once_and_preserves_secondary_reasons() {
+        let mut requested = pr();
+        requested.review_requested = true;
+        let both = classify(&requested, Some("old"), None, None, None).unwrap();
+        let updated = classify(&pr(), Some("old"), None, None, None).unwrap();
+        let rows = grouped(vec![updated, both]);
+        assert_eq!(rows.iter().map(Item::group).collect::<Vec<_>>(), ["Needs review", "Updated"]);
+        assert_eq!(rows[0].reasons.len(), 2);
+    }
+
+    #[test]
+    fn existing_settings_start_in_inbox_and_remember_the_classic_view() {
+        use crate::settings::Settings;
+        let mut settings: Settings = serde_json::from_str(r#"{"hideAi":true}"#).unwrap();
+        assert!(!settings.pull_requests_sidebar);
+        settings.pull_requests_sidebar = true;
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(saved.pull_requests_sidebar && saved.hide_ai);
     }
 
     #[test]
@@ -343,7 +470,10 @@ mod tests {
         for head in [None, Some(""), Some("new")] {
             assert!(classify(&p, head, None, None, None).is_none());
         }
-        let ai = PreReview::Done { findings: 2, head: Some("old".into()) };
+        let ai = PreReview::Done {
+            findings: 2,
+            head: Some("old".into()),
+        };
         assert!(classify(&p, None, None, Some(&ai), None).is_none());
         p.review_requested = true;
         let item = classify(&p, Some("old"), None, Some(&ai), None).unwrap();
@@ -358,7 +488,10 @@ mod tests {
         p.review_decision = Some("APPROVED".into());
         p.is_author = true;
         assert!(classify(&p, None, None, None, None).is_none());
-        p.ci_status = Some(CiStatus { state: "SUCCESS".into(), ..Default::default() });
+        p.ci_status = Some(CiStatus {
+            state: "SUCCESS".into(),
+            ..Default::default()
+        });
         assert_eq!(classify(&p, None, None, None, None).unwrap().reasons, ["Ready to merge"]);
         p.is_draft = true;
         assert!(classify(&p, None, None, None, None).is_none());
@@ -369,16 +502,40 @@ mod tests {
 
     #[test]
     fn only_latest_unread_human_feedback_counts() {
-        let comment =
-            FeedItem { pr_url: "pr".into(), author_login: "Alice".into(), body: "Why?".into(), created_at: "2".into(), ..Default::default() };
+        let comment = FeedItem {
+            pr_url: "pr".into(),
+            author_login: "Alice".into(),
+            body: "Why?".into(),
+            created_at: "2".into(),
+            ..Default::default()
+        };
         let feed = FeedList {
             items: vec![
                 comment.clone(),
-                FeedItem { created_at: "1".into(), ..comment.clone() },
-                FeedItem { created_at: "3".into(), is_bot: true, ..comment.clone() },
-                FeedItem { created_at: "4".into(), author_login: "ME".into(), ..comment.clone() },
-                FeedItem { created_at: "5".into(), read_at: Some("6".into()), ..comment.clone() },
-                FeedItem { created_at: "6".into(), body: " ".into(), ..comment },
+                FeedItem {
+                    created_at: "1".into(),
+                    ..comment.clone()
+                },
+                FeedItem {
+                    created_at: "3".into(),
+                    is_bot: true,
+                    ..comment.clone()
+                },
+                FeedItem {
+                    created_at: "4".into(),
+                    author_login: "ME".into(),
+                    ..comment.clone()
+                },
+                FeedItem {
+                    created_at: "5".into(),
+                    read_at: Some("6".into()),
+                    ..comment.clone()
+                },
+                FeedItem {
+                    created_at: "6".into(),
+                    body: " ".into(),
+                    ..comment
+                },
             ],
             ..Default::default()
         };
@@ -390,7 +547,10 @@ mod tests {
     #[test]
     fn done_survives_reload_until_new_activity() {
         let mut p = pr();
-        let mut comment = FeedItem { created_at: "2".into(), ..Default::default() };
+        let mut comment = FeedItem {
+            created_at: "2".into(),
+            ..Default::default()
+        };
         let old = classify(&p, None, Some(&comment), None, None).unwrap().activity;
         let saved: Activity = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
         let done = |p: &SearchedPr, reply: Option<&FeedItem>, ai: Option<&PreReview>| classify(p, None, reply, ai, Some(&saved)).unwrap().done;
@@ -400,7 +560,10 @@ mod tests {
         assert!(done(&p, Some(&comment), None));
         comment.created_at = "3".into();
         assert!(!done(&p, Some(&comment), None));
-        let ai = PreReview::Done { findings: 0, head: Some("new".into()) };
+        let ai = PreReview::Done {
+            findings: 0,
+            head: Some("new".into()),
+        };
         assert!(!done(&p, None, Some(&ai)));
         p.review_requested = true;
         assert!(!done(&p, None, None));

@@ -10,6 +10,8 @@ pub const UI_FONT: &str = "Inter";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// Inbox is the initial sidebar. Keep the classic list when selected.
+    pub pull_requests_sidebar: bool,
     /// Family name (or CSS family list) for code; `None` uses the bundled default.
     pub code_font: Option<String>,
     /// Theme id from [`THEMES`]; `None` is the default (OpenCode).
