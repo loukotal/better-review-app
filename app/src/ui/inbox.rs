@@ -1,5 +1,9 @@
 //! One action per open PR, showing all the reasons it needs attention.
-use std::{collections::HashMap, fs};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    time::Instant,
+};
 
 use rune::{El, Key, KeyEvent, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
@@ -37,9 +41,10 @@ impl Activity {
 #[derive(Default)]
 pub(crate) struct Inbox {
     pub version: u64,
-    collapsed: std::collections::HashSet<&'static str>,
+    collapsed: HashSet<&'static str>,
     focused: bool,
     done: HashMap<String, Activity>,
+    requested_at: HashMap<String, Instant>,
     reviewed: HashMap<String, String>,
     generation: u64,
     selected: Option<String>,
@@ -68,6 +73,23 @@ impl Inbox {
         self.error = result.err().map(|e| format!("Could not save Done items · {e}"));
     }
 
+    // Compare unfiltered lists so switching tabs or clearing a search never bumps a PR.
+    pub(crate) fn update_requests(&mut self, previous: &[SearchedPr], next: &[SearchedPr], now: Instant) {
+        let known: HashSet<_> = previous.iter().filter(|pr| needs_review(pr)).map(|pr| pr.url.as_str()).collect();
+        self.requested_at = next
+            .iter()
+            .filter(|pr| needs_review(pr))
+            .filter_map(|pr| {
+                let at = if known.contains(pr.url.as_str()) {
+                    *self.requested_at.get(&pr.url)?
+                } else {
+                    now
+                };
+                Some((pr.url.clone(), at))
+            })
+            .collect();
+    }
+
     fn index(&self, items: &[Item]) -> usize {
         items.iter().position(|i| Some(&i.url) == self.selected.as_ref()).unwrap_or(0)
     }
@@ -79,11 +101,16 @@ struct Item {
     reasons: Vec<&'static str>,
     activity: Activity,
     done: bool,
-    observed: Option<std::time::Instant>,
+    observed: Option<Instant>,
+    review_time: String,
+}
+
+fn needs_review(pr: &SearchedPr) -> bool {
+    !pr.is_draft && !pr.is_author && pr.review_requested
 }
 
 fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, ai: Option<&PreReview>, old: Option<&Activity>) -> Option<Item> {
-    let requested = !pr.is_draft && !pr.is_author && pr.review_requested;
+    let requested = needs_review(pr);
     let updated =
         !pr.is_draft && !pr.is_author && !pr.head_ref_oid.is_empty() && reviewed.is_some_and(|sha| !sha.is_empty() && sha != pr.head_ref_oid);
     let ready = pr.is_author
@@ -91,9 +118,12 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
         && pr.review_decision.as_deref() == Some("APPROVED")
         && pr.ci_status.as_ref().is_some_and(|ci| ci.state == "SUCCESS");
     let (ai, observed, ai_timestamp) = match ai {
-        Some(PreReview::Done { findings, head, observed, timestamp }) if head.as_ref().is_none_or(|h| h == &pr.head_ref_oid) => {
-            (Some(*findings), *observed, timestamp.clone())
-        }
+        Some(PreReview::Done {
+            findings,
+            head,
+            observed,
+            timestamp,
+        }) if head.as_ref().is_none_or(|h| h == &pr.head_ref_oid) => (Some(*findings), *observed, timestamp.clone()),
         _ => (None, None, None),
     };
     let activity = Activity {
@@ -145,13 +175,19 @@ fn classify(pr: &SearchedPr, reviewed: Option<&str>, reply: Option<&FeedItem>, a
         url: pr.url.clone(),
         meta,
         reasons,
+        // GitHub uses whole UTC seconds, assistant messages include milliseconds.
+        review_time: pr
+            .created_at
+            .trim_end_matches('Z')
+            .max(activity.ai_timestamp.as_deref().unwrap_or_default().trim_end_matches('Z'))
+            .to_owned(),
         activity,
         done,
         observed,
     })
 }
 
-const GROUPS: [&str; 5] = ["AI finished", "Needs review", "Updated", "Needs reply", "Ready to merge"];
+const GROUPS: [&str; 4] = ["Reviews", "Updated", "Needs reply", "Ready to merge"];
 
 impl Item {
     fn group(&self) -> &'static str {
@@ -159,6 +195,7 @@ impl Item {
             return "Done";
         }
         match self.reasons.first().copied() {
+            Some("AI finished" | "Needs review") => "Reviews",
             Some("Updated since your review" | "New commits") => "Updated",
             Some(reason) => reason,
             None => "Done",
@@ -191,15 +228,16 @@ fn items(s: &State) -> Vec<Item> {
         })
         .filter(|i| i.done == s.inbox.show_done)
         .collect();
-    grouped(rows)
+    grouped(rows, &s.inbox.requested_at)
 }
 
-fn grouped(mut rows: Vec<Item>) -> Vec<Item> {
+fn grouped(mut rows: Vec<Item>, requested_at: &HashMap<String, Instant>) -> Vec<Item> {
+    let latest = |item: &Item| item.observed.max(requested_at.get(&item.url).copied());
     let rank = |item: &Item| GROUPS.iter().position(|g| *g == item.group());
     rows.sort_by(|a, b| {
         rank(a).cmp(&rank(b)).then_with(|| {
-            if a.group() == "AI finished" {
-                b.observed.cmp(&a.observed).then_with(|| b.activity.ai_timestamp.cmp(&a.activity.ai_timestamp))
+            if a.group() == "Reviews" {
+                latest(b).cmp(&latest(a)).then_with(|| b.review_time.cmp(&a.review_time))
             } else {
                 std::cmp::Ordering::Equal
             }
@@ -465,8 +503,8 @@ mod tests {
         requested.review_requested = true;
         let both = classify(&requested, Some("old"), None, None, None).unwrap();
         let updated = classify(&pr(), Some("old"), None, None, None).unwrap();
-        let rows = grouped(vec![updated, both]);
-        assert_eq!(rows.iter().map(Item::group).collect::<Vec<_>>(), ["Needs review", "Updated"]);
+        let rows = grouped(vec![updated, both], &HashMap::new());
+        assert_eq!(rows.iter().map(Item::group).collect::<Vec<_>>(), ["Reviews", "Updated"]);
         assert_eq!(rows[0].reasons.len(), 2);
     }
 
@@ -485,12 +523,59 @@ mod tests {
             classify(&p, None, None, Some(&ai), None).unwrap()
         };
         let running = classify(&p, None, None, Some(&PreReview::Running), None).unwrap();
-        let rows = grouped(vec![running, finished(None, "4"), finished(Some(now), "2"),
-            finished(Some(now + std::time::Duration::from_secs(1)), "1"), finished(Some(now), "3")]);
+        let rows = grouped(
+            vec![
+                running,
+                finished(None, "4"),
+                finished(Some(now), "2"),
+                finished(Some(now + std::time::Duration::from_secs(1)), "1"),
+                finished(Some(now), "3"),
+            ],
+            &HashMap::new(),
+        );
         assert_eq!(rows[0].reasons, ["AI finished", "Needs review"]);
-        assert_eq!(rows.iter().map(|r| r.activity.ai_timestamp.as_deref()).collect::<Vec<_>>(),
-            [Some("1"), Some("3"), Some("2"), Some("4"), None]);
-        assert_eq!(rows[4].group(), "Needs review");
+        assert_eq!(
+            rows.iter().map(|r| r.activity.ai_timestamp.as_deref()).collect::<Vec<_>>(),
+            [Some("1"), Some("3"), Some("2"), Some("4"), None]
+        );
+        assert!(rows.iter().all(|row| row.group() == "Reviews"));
+    }
+
+    #[test]
+    fn new_requests_and_completed_reviews_take_turns_at_the_top() {
+        let mut inbox = Inbox::default();
+        let start = Instant::now();
+        let later = start + std::time::Duration::from_secs(1);
+        let request = |url: &str, time: &str| SearchedPr {
+            url: url.into(),
+            created_at: time.into(),
+            review_requested: true,
+            ..pr()
+        };
+        let a = request("a", "2026-12-01T00:00:00Z");
+        let b = request("b", "2026-12-03T00:00:00Z");
+        let c = request("c", "2026-12-02T00:00:00Z");
+        let order = |inbox: &Inbox, prs: &[SearchedPr], observed| {
+            let ai = PreReview::Done {
+                findings: 0,
+                head: None,
+                observed,
+                timestamp: Some("2026-12-02T00:00:00.500Z".into()),
+            };
+            let rows = prs
+                .iter()
+                .map(|p| classify(p, None, None, (p.url == "a").then_some(&ai), None).unwrap())
+                .collect();
+            grouped(rows, &inbox.requested_at).into_iter().map(|item| item.url).collect::<Vec<_>>()
+        };
+        let initial = [a.clone(), b.clone()];
+        let all = [a, b, c];
+        assert_eq!(order(&inbox, &all, None), ["b", "a", "c"]);
+        assert_eq!(order(&inbox, &initial, Some(start)), ["a", "b"]);
+        inbox.update_requests(&initial, &all, later);
+        inbox.update_requests(&all, &all, later + std::time::Duration::from_secs(1));
+        assert_eq!(order(&inbox, &all, Some(start)), ["c", "a", "b"]);
+        assert_eq!(order(&inbox, &all, Some(later + std::time::Duration::from_secs(2))), ["a", "c", "b"]);
     }
 
     #[test]

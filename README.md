@@ -48,8 +48,9 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
   retries a failed one).
 * **Sidebar** opens on **Inbox** by default. Switch to **Pull requests** for Review, Mine
   and All. Switching keeps the current PR open and the app remembers the view across launches.
-* **Inbox** puts finished AI reviews first, newest observed completion first. Reviews loaded
-  together are sorted by the latest assistant message. Other PRs follow in collapsible sections. Each PR appears once. Hover for all
+* **Inbox** combines review requests and completed AI reviews in **Reviews**. A new review
+  request or AI completion moves that PR to the top. On startup, the list uses PR creation
+  and latest assistant message times. Each PR appears once. Hover for all
   its reasons for attention. It tracks
   review requests, updates since a local review, unread human feedback, completed AI reviews,
   and your approved PRs with green CI. Check merge restrictions in Overview.

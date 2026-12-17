@@ -339,8 +339,7 @@ fn on_watch(
         let new_requests = new_review_requests(&mut s.desktop.requested, &list.prs, seeded);
         let urls: Vec<String> = list.prs.iter().map(|p| p.url.clone()).collect();
         load_ai_statuses(s, urls, false);
-        s.prs = Load::Ready(list.prs);
-        s.prs_version += 1;
+        s.replace_prs(list.prs);
         if !s.settings.pull_requests_sidebar { crate::ui::inbox::load_reviews(s); }
         s.persist_soon();
         for p in &new_requests {

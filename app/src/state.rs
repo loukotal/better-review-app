@@ -588,6 +588,14 @@ impl State {
 
     // --- PR list ---------------------------------------------------------------------------
 
+    pub(crate) fn replace_prs(&mut self, prs: Vec<SearchedPr>) {
+        if let Load::Ready(previous) = &self.prs {
+            self.inbox.update_requests(previous, &prs, std::time::Instant::now());
+        }
+        self.prs = Load::Ready(prs);
+        self.prs_version += 1;
+    }
+
     pub fn load_prs(&mut self, refresh: bool) {
         // A list on screen (possibly from disk) stays while the new one loads.
         if refresh || matches!(self.prs, Load::Ready(_)) {
@@ -616,8 +624,7 @@ impl State {
                             }
                         }
                         let all: Vec<String> = list.prs.iter().map(|p| p.url.clone()).collect();
-                        s.prs = Load::Ready(list.prs);
-                        s.prs_version += 1;
+                        s.replace_prs(list.prs);
                         if !s.settings.pull_requests_sidebar {
                             crate::ui::inbox::load_reviews(s);
                         }
