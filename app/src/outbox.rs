@@ -8,7 +8,7 @@ use crate::types::{OutboxOperation, OutboxReceipt};
 
 #[derive(Default, Deserialize)]
 pub struct Snapshot {
-    revision: u64,
+    pub revision: u64,
     pub operations: Vec<OutboxOperation>,
 }
 
@@ -16,7 +16,8 @@ pub struct Snapshot {
 pub struct Outbox {
     pub snapshot: Snapshot,
     pub open: bool,
-    pub retrying: Option<String>,
+    pub busy: bool,
+    pub confirm_all: bool,
     pub unavailable: bool,
 }
 
@@ -35,17 +36,34 @@ impl OutboxOperation {
             && (!stale || self.command.action.kind == "inline-comment")
     }
 
-    fn retry(&self) -> Option<Value> {
-        self.can_retry().then(|| {
-            json!({
-                "kind": "retry", "requestId": uuid(),
-                "operationId": self.command.operation_id, "expectedRevision": self.revision,
-            })
+    pub fn can_cancel(&self) -> bool {
+        self.active() && matches!(self.status.as_str(), "queued" | "retry-failed")
+    }
+
+    fn control(&self, kind: &str) -> Value {
+        json!({
+            "kind": kind, "requestId": uuid(),
+            "operationId": self.command.operation_id, "expectedRevision": self.revision,
         })
+    }
+
+    fn retry(&self) -> Option<Value> {
+        self.can_retry().then(|| self.control("retry"))
     }
 }
 
 impl Snapshot {
+    fn cancellations(&self, id: Option<&str>) -> Vec<Value> {
+        // The server returns FIFO order and wakes its worker after each control.
+        // Leave the blocking item in place until the rest have been cancelled.
+        self.operations
+            .iter()
+            .rev()
+            .filter(|op| op.can_cancel() && id.is_none_or(|id| id == op.command.operation_id))
+            .map(|op| op.control("cancel"))
+            .collect()
+    }
+
     pub fn find(&self, id: &str) -> Option<&OutboxOperation> {
         self.operations
             .iter()
@@ -56,6 +74,7 @@ impl Snapshot {
         let op = self.find(id)?;
         match op.status.as_str() {
             "synced" => Some(Ok(())),
+            "cancelled" => Some(Err("Cancelled".into())),
             "queued" | "inflight" => None,
             "uncertain" => Some(Err(
                 "Delivery uncertain. Check GitHub before posting again.".into(),
@@ -77,6 +96,7 @@ impl Outbox {
         if snapshot.revision <= self.snapshot.revision {
             return changed;
         }
+        self.confirm_all = false;
         self.snapshot = snapshot;
         true
     }
@@ -86,6 +106,17 @@ impl PrView {
     pub fn update_outbox(&mut self, result: ApiResult<Snapshot>) -> bool {
         if !self.outbox.apply(result) {
             return false;
+        }
+        let before = self.pending.len();
+        self.pending.retain(|pc| {
+            !self
+                .outbox
+                .snapshot
+                .find(&pc.op)
+                .is_some_and(|op| op.status == "cancelled")
+        });
+        if self.pending.len() != before {
+            self.sync_annotations();
         }
         for pc in &mut self.pending {
             let Some(op) = self.outbox.snapshot.find(&pc.op) else {
@@ -117,39 +148,49 @@ impl State {
     }
 
     pub fn retry_outbox(&mut self, id: String) {
-        let Some(pr) = self.pr.as_mut() else { return };
-        if pr.outbox.retrying.is_some() {
-            return;
-        }
-        let Some(control) = pr
+        let Some(pr) = self.pr.as_ref() else { return };
+        if let Some(control) = pr
             .outbox
             .snapshot
             .find(&id)
             .and_then(OutboxOperation::retry)
-        else {
+        {
+            self.control_outbox(vec![control]);
+        }
+    }
+
+    pub fn cancel_outbox(&mut self, id: Option<&str>, revision: u64) {
+        let Some(pr) = self.pr.as_ref() else { return };
+        let queue = &pr.outbox;
+        if queue.unavailable
+            || queue.snapshot.revision != revision
+            || (id.is_none() && !queue.confirm_all)
+        {
             return;
-        };
+        }
+        self.control_outbox(queue.snapshot.cancellations(id));
+    }
+
+    fn control_outbox(&mut self, controls: Vec<Value>) {
+        let Some(pr) = self.pr.as_mut() else { return };
+        if pr.outbox.busy || controls.is_empty() || self.api.is_none() {
+            return;
+        }
         let Some(scope) = pr.scope_json() else { return };
-        pr.outbox.retrying = Some(id);
+        pr.outbox.busy = true;
+        pr.outbox.confirm_all = false;
         self.bg_pr(
             "githubOutbox.control",
             move |api| {
-                let receipt = api.mutate::<OutboxReceipt>("githubOutbox.control", control);
-                (receipt, api.query("githubOutbox.snapshot", scope))
+                let result = run_controls(controls, |control| {
+                    api.mutate("githubOutbox.control", control)
+                });
+                (result, api.query("githubOutbox.snapshot", scope))
             },
-            |pr, (receipt, snapshot), _| {
-                pr.outbox.retrying = None;
+            |pr, (result, snapshot), _| {
+                pr.outbox.busy = false;
                 pr.update_outbox(snapshot);
-                let error = match receipt {
-                    Err(e) => Some(e),
-                    Ok(r) if r.outcome == "rejected" => Some(
-                        r.error
-                            .map(|e| e.message)
-                            .unwrap_or_else(|| "Retry rejected".into()),
-                    ),
-                    _ => None,
-                };
-                if let Some(e) = error {
+                if let Err(e) = result {
                     pr.notice = Some((false, e));
                 }
                 true
@@ -157,6 +198,23 @@ impl State {
         );
         self.after_write();
     }
+}
+
+fn run_controls(
+    controls: Vec<Value>,
+    mut send: impl FnMut(Value) -> ApiResult<OutboxReceipt>,
+) -> ApiResult<()> {
+    // Stop on the first failure so we don't release writes behind a blocked item.
+    for control in controls {
+        let receipt = send(control)?;
+        if !matches!(receipt.outcome.as_str(), "applied" | "duplicate") {
+            return Err(receipt
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "Outbox change rejected".into()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -203,6 +261,42 @@ mod tests {
         assert!(op.can_retry());
         op.archived_at = Some("2026-01-01".into());
         assert!(!op.active() && !op.can_retry());
+    }
+
+    #[test]
+    fn cancel_only_unsent_items_and_stop_before_unblocking_on_error() {
+        let mut queue = snapshot(10);
+        for status in ["queued", "inflight", "uncertain", "cancelled", "queued"] {
+            let mut op = queue.operations[0].clone();
+            op.command.operation_id = format!("item-{}", queue.operations.len());
+            op.status = status.into();
+            queue.operations.push(op);
+        }
+        let controls = queue.cancellations(None);
+        assert_eq!(
+            controls
+                .iter()
+                .map(|c| c["operationId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["item-6", "item-2", "old"]
+        );
+        assert_eq!(controls[0]["kind"], "cancel");
+        assert_eq!(controls[0]["expectedRevision"], 7);
+        assert_ne!(controls[0]["requestId"], controls[1]["requestId"]);
+        assert_eq!(queue.cancellations(Some("old")).len(), 1);
+        assert!(queue.cancellations(Some("item-3")).is_empty());
+        queue.operations[0].archived_at = Some("today".into());
+        assert!(queue.cancellations(Some("old")).is_empty());
+        let mut sent = 0;
+        let result = run_controls(controls, |_| {
+            sent += 1;
+            Ok(OutboxReceipt {
+                outcome: if sent == 1 { "applied" } else { "rejected" }.into(),
+                ..Default::default()
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(sent, 2);
     }
 
     #[test]

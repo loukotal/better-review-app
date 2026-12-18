@@ -63,6 +63,28 @@ fn outbox_panel(p: &PrView, k: &'static Kit) -> El {
     if active.peek().is_none() && !queue.unavailable {
         list = list.child(label("No pending GitHub writes", k.ty.small, c.text_muted));
     }
+    let revision = queue.snapshot.revision;
+    let count = queue.snapshot.operations.iter().filter(|op| op.can_cancel()).count();
+    if queue.busy {
+        list = list.child(row().gap(6.0).items_center().child(Spinner::new().size(12.0).build(k))
+            .child(label("Updating outbox…", k.ty.small, c.text_muted)));
+    } else if count > 0 && !queue.unavailable {
+        let mut actions = row().w_full().items_center().gap(8.0);
+        if queue.confirm_all {
+            actions = actions.child(label(format!("Cancel {count} unsent on this PR?"), k.ty.small_medium, c.text_strong))
+                .child(spacer())
+                .child(Button::new("Keep").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| { if let Some(p) = s.pr.as_mut() { p.outbox.confirm_all = false; } }).build(k))
+                .child(Button::new("Confirm cancel all").control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.cancel_outbox(None, revision)).build(k));
+        } else {
+            actions = actions.child(label("Queued and failed writes", k.ty.small_medium, c.text_muted))
+                .child(spacer())
+                .child(Button::new("Cancel all").control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| { if let Some(p) = s.pr.as_mut() { p.outbox.confirm_all = true; } }).build(k));
+        }
+        list = list.child(actions);
+    }
     for op in active {
         let id = op.command.operation_id.clone();
         let action = &op.command.action;
@@ -79,11 +101,17 @@ fn outbox_panel(p: &PrView, k: &'static Kit) -> El {
             line = line.child(label(body.lines().next().unwrap_or_default().to_owned(), k.ty.small, c.text_muted).truncate());
         }
         line = line.child(spacer());
-        if queue.retrying.as_ref() == Some(&id) {
-            line = line.child(Spinner::new().size(12.0).build(k));
-        } else if queue.retrying.is_none() && op.can_retry() {
-            line = line.child(Button::new("Retry").control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.retry_outbox(id.clone())).build(k));
+        if !queue.busy && !queue.confirm_all && !queue.unavailable {
+            if op.can_retry() {
+                let retry = id.clone();
+                line = line.child(Button::new("Retry").control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.retry_outbox(retry.clone())).build(k));
+            }
+            if op.can_cancel() {
+                line = line.child(Button::new("Cancel").variant(ButtonVariant::Ghost).control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.cancel_outbox(Some(&id), revision)).build(k)
+                    .help("Cancel this write. Other queued writes may send immediately."));
+            }
         }
         list = list.child(line.key(op.command.operation_id.clone()));
         if let Some(error) = &op.error {
@@ -250,6 +278,7 @@ fn header(s: &State, k: &'static Kit) -> El {
         .on_press(|s: &mut State| {
             if let Some(p) = s.pr.as_mut() {
                 p.outbox.open = !p.outbox.open;
+                p.outbox.confirm_all = false;
                 if p.outbox.open { s.refresh_outbox(); }
             }
         }).build(k);

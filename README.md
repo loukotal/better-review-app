@@ -260,7 +260,10 @@ its custom scheme. Ordinary HTTPS links need a router to open automatically.
 
 Open **GitHub outbox** beside the PR tabs to see queued, sending, failed and
 uncertain writes for that PR, including writes from earlier sessions. **Retry**
-asks the server to retry the same failed operation. If delivery is uncertain,
+asks the server to retry the same failed operation. **Cancel** removes one queued or failed
+write and may let the next one send immediately. **Cancel all** asks for confirmation, then
+cancels queued and failed writes on this PR from newest to oldest. It stops on the first
+error. Sending and uncertain writes cannot be cancelled. If delivery is uncertain,
 check GitHub before posting again. The app won't retry that write automatically.
 
 ## Releases
