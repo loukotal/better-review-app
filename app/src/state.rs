@@ -344,8 +344,8 @@ pub struct State {
     pub before_settings: Page,
     pub sidebar: PaneState,
     pub inspector: PaneState,
-    /// Width share of the AI chat pane, which sits left of the PR.
-    pub chat_ratio: f32,
+    /// Width share of the PR when the AI chat is docked on the right.
+    pub pr_ratio: f32,
     pub prs: Load<Vec<SearchedPr>>,
     pub prs_refreshing: bool,
     /// Bumped whenever the PR list data changes; keys the memoized sidebar.
@@ -413,7 +413,7 @@ impl State {
                 p.set_open(!settings.hide_ai);
                 p
             },
-            chat_ratio: 0.36,
+            pr_ratio: 0.64,
             prs: Load::Idle,
             prs_refreshing: false,
             prs_version: 0,

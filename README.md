@@ -92,7 +92,7 @@ server, set `BETTER_REVIEW_API_URL` and `BETTER_REVIEW_API_TOKEN`.
     collapsed; Esc clears the filter. Filtering does not hide code from the diff;
   * `⌘F` searches the Original diff. **Changed lines only** limits results to additions
     and deletions. `⌘G`/`⇧⌘G` jump to the next/previous result.
-* **AI review** (chat pane left of the PR, `⌘I`; drag the divider to resize, double-click to reset):
+* **AI review** (chat pane on the right of the PR, `⌘I`; drag the divider to resize, double-click to reset):
   * a chat with the PR review agent, which runs its repository tools in a network-less
     Microsandbox VM;
   * the same model selection as the web app: the server's saved choice, or its default (the

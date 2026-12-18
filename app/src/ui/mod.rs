@@ -160,7 +160,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         toolbar = toolbar.trailing(ai.variant(ButtonVariant::Ghost).control_size(ControlSize::Small).shortcut("⌘I").show_shortcut().build(k).key("toggle-ai"));
     }
-    // The AI chat sits left of the PR (sidebar | chat | PR), in a resizable split.
     let chat_open = s.page == Page::Pr && s.pr.is_some() && !s.desktop.chat_popped && s.inspector.is_open();
     let main = if chat_open {
         // Overlays (open selects) must land in `layer` every frame, so only memoize when closed.
@@ -169,12 +168,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let overlay_open = s.open_select.is_some() || s.model_picker || s.pr.as_ref().is_some_and(|p| p.chat.actions_open);
         let chat = if !overlay_open { rune::memo("chat-memo", chat_version, || chat::view(s, k, &mut layer)) } else { chat::view(s, k, &mut layer) };
         let chat = col().h_full().min_h(0.0).w_full().fill(k.c.bg_base).child(chat.grow(1.0).min_h(0.0)).key("chat-pane");
-        rune_kit::SplitPane::horizontal(s.chat_ratio, chat, main.key("main"))
+        rune_kit::SplitPane::horizontal(s.pr_ratio, main.key("main"), chat)
             .key("agent-split")
-            .min_sizes(320.0, 520.0)
+            .min_sizes(520.0, 320.0)
             .label("Resize AI chat")
-            .on_change(|s: &mut State, r| s.chat_ratio = r)
-            .on_double_press(|s: &mut State| s.chat_ratio = 0.36)
+            .on_change(|s: &mut State, r| s.pr_ratio = r)
+            .on_double_press(|s: &mut State| s.pr_ratio = 0.64)
             .build(k)
     } else {
         main.key("main")
