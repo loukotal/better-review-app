@@ -186,20 +186,28 @@ pub fn kit(theme: &'static ThemeDef, dark: bool) -> &'static rune_kit::Kit {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static KITS: OnceLock<Mutex<HashMap<(&'static str, bool), &'static rune_kit::Kit>>> = OnceLock::new();
-    match theme.seed {
-        None if theme.id == "opencode" => rune_theme_opencode::kit(dark),
-        _ => {
-            let key = (theme.id, if theme.seed.is_some() { false } else { dark });
-            let mut map = KITS.get_or_init(Default::default).lock().unwrap();
-            *map.entry(key).or_insert_with(|| {
-                let kit = match theme.seed {
-                    Some((bg, fg, accent)) => rune_kit::Kit::from_palette(rune_kit::PaletteSeed { bg: color(bg), fg: color(fg), accent: color(accent) }),
-                    None => rune_kit::Kit::neutral(dark),
-                };
-                Box::leak(Box::new(kit))
-            })
+    let key = (theme.id, theme.seed.is_none() && dark);
+    let mut map = KITS.get_or_init(Default::default).lock().unwrap();
+    *map.entry(key).or_insert_with(|| {
+        let mut kit = match theme.seed {
+            Some((bg, fg, accent)) => rune_kit::Kit::from_palette(rune_kit::PaletteSeed { bg: color(bg), fg: color(fg), accent: color(accent) }),
+            None if theme.id == "opencode" => rune_theme_opencode::kit(dark).clone(),
+            None => rune_kit::Kit::neutral(dark),
+        };
+        // Preserve the theme's font families, weights and tracking at each size.
+        let ty = &mut kit.ty;
+        for style in [&mut ty.small, &mut ty.small_medium] {
+            style.size = 12.0;
+            style.line_height = 14.0;
         }
-    }
+        for style in [&mut ty.ui, &mut ty.ui_medium, &mut ty.body, &mut ty.mono] {
+            style.size = 13.0;
+            style.line_height = 20.0;
+        }
+        ty.body_medium.size = 15.0;
+        ty.body_medium.line_height = 22.0;
+        Box::leak(Box::new(kit))
+    })
 }
 
 /// A syntax palette: `[keyword, string, number, comment, type, function, property,

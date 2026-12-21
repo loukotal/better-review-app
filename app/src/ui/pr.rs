@@ -342,6 +342,7 @@ fn changes(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         content = content.child(row().px(16.0).py(6.0).gap(8.0).child(Spinner::new().size(12.0).build(k)).child(label("Loading commit…", k.ty.small, c.text_muted)));
     }
     let diff = DiffView::new(diff_of, diff_of_mut)
+        .code_font(k.ty.mono)
         .syntax_theme(crate::ui::syntax(k))
         .key("diff")
         .fold_row(FoldRow::LineInfo)

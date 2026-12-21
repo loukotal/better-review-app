@@ -829,6 +829,7 @@ pub fn dock_chat(s: &mut State, tx: &mut Tx) {
 }
 
 fn chat_window_view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(s.settings.zoom());
     let k: &'static Kit = crate::ui::kit(s, cx);
     crate::ui::set_syntax(s, k);
     let mut layer = Vec::new();

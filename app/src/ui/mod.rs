@@ -41,7 +41,15 @@ pub fn syntax(k: &Kit) -> rune_kit::syntax::SyntaxTheme {
 
 /// Markdown in this frame's kit and code palette.
 pub fn md_k(src: impl Into<String>) -> rune_kit::Markdown {
-    let style = KIT.with_borrow(|k| k.map(|k| rune_kit::MarkdownStyle::from_kit(k).syntax_theme(syntax(k))));
+    let style = KIT.with_borrow(|k| k.map(|k| {
+        rune_kit::MarkdownStyle::from_kit(k)
+            .body_font(k.ty.body)
+            .heading_font(1, k.ty.body_medium)
+            .heading_font(2, k.ty.body_medium)
+            .code_block_font(k.ty.mono)
+            .inline_code_font(1.0, k.ty.mono.weight)
+            .syntax_theme(syntax(k))
+    }));
     let m = rune_kit::Markdown::new(src);
     match style {
         Some(st) => m.style(st),

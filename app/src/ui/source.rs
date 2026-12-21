@@ -386,7 +386,7 @@ fn file_view(b: &Browser, k: &'static Kit) -> El {
         .selection_group(true)
         .virtual_rows(
             lines.len(),
-            22.,
+            k.ty.mono.line_height,
             |_: &State, i| format!("line-{}", i + 1).into(),
             move |s: &State, i| {
                 let Some(b) = s.pr.as_ref().and_then(|p| p.source.as_ref()) else {
@@ -398,7 +398,7 @@ fn file_view(b: &Browser, k: &'static Kit) -> El {
                 let Some(src) = b.lines.ready().and_then(|l| l.get(i)) else {
                     return rune::el();
                 };
-                let mut r = row().w_full().min_h(22.).px(8.).gap(10.);
+                let mut r = row().w_full().min_h(k.ty.mono.line_height).px(8.).gap(10.);
                 if *line == i + 1 {
                     r = r.fill(k.c.surface_hover)
                 }
