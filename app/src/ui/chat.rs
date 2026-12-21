@@ -142,7 +142,7 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .child(Switch::new(s.ste100).label("Simple English").on_toggle(|s: &mut State| s.ste100 = !s.ste100).build(k)) };
 
     // Transcript.
-    let mut transcript = col().key("transcript").w_full().gap(14.0).padding(14.0);
+    let mut transcript = col().key("transcript").w_full().gap(20.0).padding(20.0);
     match &chat.render {
         None if chat.error.is_none() => {
             transcript = transcript.child(row().gap(8.0).child(Spinner::new().build(k)).child(label("Loading conversation…", k.ty.ui, c.text_muted)));
@@ -166,7 +166,8 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
             }
             let findings = p.ai_annotations();
             if !findings.is_empty() {
-                let mut list = col().w_full().gap(2.0).child(label(format!("{} findings in the diff", findings.len()), k.ty.small_medium, c.text_muted));
+                let mut list = col().w_full().gap(4.0)
+                    .child(label(format!("{} findings in the diff", findings.len()), k.ty.small_medium, c.text_muted).pb(4.0));
                 for (i, f) in findings.iter().enumerate() {
                     let (file, line) = (f.file.clone(), f.line);
                     let tone = match f.severity {
@@ -179,8 +180,8 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
                             .key(format!("finding-{i}"))
                             .w_full()
                             .gap(8.0)
-                            .px(6.0)
-                            .py(4.0)
+                            .px(8.0)
+                            .py(6.0)
                             .radius(k.radius.sm)
                             .items_center()
                             .role("button")
@@ -281,9 +282,9 @@ pub fn view(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().gap(8.0).px(12.0).pt(10.0).pb(8.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(header).child(picker.key("model-picker")).child(if has_messages && !p.ai_stale() { rune::el() } else { actions }))
+        .child(col().w_full().gap(8.0).px(16.0).py(12.0).border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak).child(header).child(picker.key("model-picker")).child(if has_messages && !p.ai_stale() { rune::el() } else { actions }))
         .child(scroll)
-        .child(col().w_full().gap(6.0).padding(12.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak).child(area).child(footer))
+        .child(col().w_full().gap(8.0).px(16.0).py(12.0).border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak).child(area).child(footer))
 }
 
 /// The web's "Actions" popover: review prompts, pull latest, compact, copy feedback.

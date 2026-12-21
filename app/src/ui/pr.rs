@@ -387,6 +387,9 @@ fn changes(s: &State, k: &'static Kit, layer: &mut Vec<El>) -> El {
     if p.show_tree {
         body = body.child(if p.tracking() && p.progress.comments { super::review::comments(p, k) } else { file_tree(s, k) });
     }
+    if s.inspector.is_open() && !s.desktop.chat_popped {
+        content = content.pr(8.0);
+    }
     body = body.child(content);
     col().w_full().grow(1.0).min_h(0.0).child(toolbar.key("changes-toolbar")).child(body.key("changes-body"))
 }
@@ -1230,6 +1233,8 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
     let for_agent = ai.for_agent();
     card(k)
         .key(format!("ai-{}", ai.id))
+        .padding(14.0)
+        .gap(12.0)
         .fill(tone.bg)
         .border(1.0, tone.border)
         .child(
@@ -1242,8 +1247,7 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
         .child(crate::ui::md_pr(ai.message.clone()).selectable(true).build(k))
         .child(
             row()
-                .gap(6.0).flex_wrap()
-                .child(spacer())
+                .w_full().gap(6.0).flex_wrap().justify_end()
                 .child(Button::new("Dismiss").variant(ButtonVariant::Ghost).control_size(ControlSize::Small).on_press(move |s: &mut State| {
                     if let Some(p) = s.pr.as_mut() {
                         p.hidden_ai.push(id.clone());

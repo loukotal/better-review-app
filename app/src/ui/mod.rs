@@ -118,7 +118,7 @@ fn md_ai(src: String, k: &Kit) -> rune_kit::Markdown {
             Some(Severity::Critical) => danger,
             None => return quote,
         };
-        quote.fill(tone.bg).radius(radius).py(8.0).pr(10.0)
+        quote.fill(tone.bg).radius(radius).py(12.0).pr(14.0)
     })
 }
 
