@@ -23,6 +23,23 @@ impl Severity {
             _ => Severity::Info,
         }
     }
+    fn icon(self) -> &'static str {
+        match self {
+            Severity::Info => "ℹ️",
+            Severity::Warning => "⚠️",
+            Severity::Critical => "⛔",
+        }
+    }
+
+    /// Rune supplies the plain text of the rendered quote, without Markdown markers.
+    pub fn from_quote(text: &str) -> Option<Self> {
+        [Self::Info, Self::Warning, Self::Critical].into_iter().find(|severity| {
+            text.strip_prefix(severity.icon())
+                .and_then(|rest| rest.trim_start().strip_prefix(severity.label()))
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Severity::Info => "Info",
@@ -103,11 +120,7 @@ pub fn parse(content: &str) -> Parsed {
         let line: u32 = c[2].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(1);
         let severity = Severity::parse(&c[3]);
         let message = c[4].trim().to_owned();
-        let icon = match severity {
-            Severity::Info => "ℹ️",
-            Severity::Warning => "⚠️",
-            Severity::Critical => "⛔",
-        };
+        let icon = severity.icon();
         let out = format!("\n\n> {icon} **{}** `{file}:{line}`\n>\n> {}\n\n", severity.label(), message.replace('\n', "\n> "));
         annotations.push(AiAnnotation { id: stable_id(&file, line, severity, &message), file, line, severity, message });
         out
@@ -121,6 +134,16 @@ pub fn parse(content: &str) -> Parsed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_annotation_headers_get_severity_colors() {
+        for severity in [Severity::Info, Severity::Warning, Severity::Critical] {
+            let header = format!("{} {} src/lib.rs:5", severity.icon(), severity.label());
+            assert_eq!(Severity::from_quote(&header), Some(severity));
+        }
+        assert_eq!(Severity::from_quote("Warning about a change"), None);
+        assert_eq!(Severity::from_quote("⚠️ WarningSigns"), None);
+    }
+
     #[test]
     fn findings_copy_with_their_place() {
         let a = AiAnnotation { id: "1".into(), file: "src/a.ts".into(), line: 12, severity: Severity::Warning, message: " Null check missing.\n".into() };

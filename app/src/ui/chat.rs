@@ -447,7 +447,10 @@ fn message(k: &Kit, m: &crate::state::ChatMessage) -> El {
     }
     for (i, part) in m.parts.iter().enumerate() {
         out = out.child(match part {
-            ChatPart::Markdown(md) => crate::ui::md_pr(md.clone()).selectable(true).build(k).key(format!("{}-{i}", m.id)),
+            ChatPart::Markdown(md) => {
+                let text = if m.user { super::md_pr(md.clone()) } else { super::md_ai(md.clone(), k) };
+                text.selectable(true).build(k).key(format!("{}-{i}", m.id))
+            }
             ChatPart::Reasoning(t) => {
                 let short: String = t.chars().take(600).collect();
                 col()

@@ -965,7 +965,7 @@ fn inline_ask(s: &State, k: &'static Kit) -> El {
                 let status = if tools > 0 { format!("Looking at the code… ({tools} tool calls)") } else { "Thinking…".into() };
                 card_ = card_.child(row().gap(8.0).items_center().child(Spinner::new().size(12.0).build(k)).child(label(status, k.ty.small, c.text_muted)));
             } else {
-                card_ = card_.child(crate::ui::md_pr(text_md).selectable(true).build(k));
+                card_ = card_.child(super::md_ai(text_md, k).selectable(true).build(k));
             }
             card_ = card_.child(
                 row()
@@ -1216,9 +1216,9 @@ fn thread(s: &State, k: &'static Kit, root: &PrComment) -> El {
 fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El {
     let c = &k.c;
     let (tone, variant) = match ai.severity {
-        Severity::Info => (c.info.border, BadgeVariant::Accent),
-        Severity::Warning => (c.warning.border, BadgeVariant::Warning),
-        Severity::Critical => (c.danger.border, BadgeVariant::Danger),
+        Severity::Info => (c.info, BadgeVariant::Accent),
+        Severity::Warning => (c.warning, BadgeVariant::Warning),
+        Severity::Critical => (c.danger, BadgeVariant::Danger),
     };
     let id = ai.id.clone();
     let draft_body = format!("`{}:{}`\n\n{}", ai.file, ai.line, ai.message.trim());
@@ -1229,7 +1229,8 @@ fn ai_card(k: &'static Kit, ai: &crate::tokens::AiAnnotation, file: usize) -> El
     let for_agent = ai.for_agent();
     card(k)
         .key(format!("ai-{}", ai.id))
-        .border(1.0, tone)
+        .fill(tone.bg)
+        .border(1.0, tone.border)
         .child(
             row()
                 .gap(8.0)

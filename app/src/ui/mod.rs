@@ -99,6 +99,21 @@ pub fn md_pr(src: impl Into<String>) -> rune_kit::Markdown {
         .on_link_tx(open_md_link)
 }
 
+fn md_ai(src: String, k: &Kit) -> rune_kit::Markdown {
+    use crate::tokens::Severity;
+    let (info, warning, danger) = (k.c.info, k.c.warning, k.c.danger);
+    let radius = k.radius.sm;
+    md_pr(src).quote_frame(move |quote, frame| {
+        let tone = match Severity::from_quote(frame.text) {
+            Some(Severity::Info) => info,
+            Some(Severity::Warning) => warning,
+            Some(Severity::Critical) => danger,
+            None => return quote,
+        };
+        quote.fill(tone.bg).radius(radius).py(8.0).pr(10.0)
+    })
+}
+
 fn open_md_link(s: &mut State, url: &str, tx: &mut Tx) {
     if let Some((line, path)) = url.strip_prefix("br-file:").and_then(|r| r.split_once(':')) {
         pr::jump_to(s, path, line.parse().unwrap_or(0), tx);
